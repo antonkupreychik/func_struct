@@ -1,0 +1,631 @@
+package ru.sfera.platform.func_struct_cost.service;
+
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.data.domain.Pageable;
+import org.springframework.scheduling.annotation.Async;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.client.RestClientException;
+import ru.sfera.platform.core.api.domains.DomainContextAware;
+import ru.sfera.platform.core.api.entity.service.PublicEntityService;
+import ru.sfera.platform.domain.User;
+import ru.sfera.platform.domain.entity.Entity;
+import ru.sfera.platform.func_struct_cost.config.PluginFinanceFuncStructProperties;
+import ru.sfera.platform.func_struct_cost.mapper.PluginFuncStructCostMapper;
+import ru.sfera.platform.func_struct_cost.model.dto.FuncStructCostGroupedDto;
+import ru.sfera.platform.func_struct_cost.model.dto.FuncStructurePeriodDates;
+import ru.sfera.platform.func_struct_cost.model.entity.JpaFuncStructCost;
+import ru.sfera.platform.func_struct_cost.repository.FuncStructCostRepository;
+import ru.sfera.platform.func_struct_cost.service.comparator.PathComparator;
+import ru.sfera.platform.func_struct_cost.service.comparator.TeamPathComparator;
+import ru.sfera.platform.readonly.entity.ReadOnlyEntity;
+import ru.sfera.platform.readonly.entity.ReadOnlyRelation;
+import ru.sfera.platform.repositories.entity.EntityRepository;
+import ru.sfera.platform.team.api.common.repository.RateHistoryRepository;
+import ru.sfera.platform.team.api.common.service.CatalogService;
+import ru.sfera.platform.team.api.common.utils.CustomFieldsUtil;
+import ru.sfera.platform.team.api.common.utils.RelationPropertiesConverter;
+import ru.sfera.platform.team.api.finances.model.dto.Day;
+import ru.sfera.platform.team.api.finances.model.dto.Month;
+import ru.sfera.platform.team.api.security.utils.AuthenticationExtractor;
+
+import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import java.util.function.Function;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
+
+import static java.util.stream.Collectors.toSet;
+import static ru.sfera.platform.func_struct_cost.model.dto.CalcStatus.DONE;
+import static ru.sfera.platform.func_struct_cost.model.dto.CalcStatus.ERROR;
+import static ru.sfera.platform.func_struct_cost.model.dto.CalcStatus.IN_PROGRESS;
+import static ru.sfera.platform.func_struct_cost.model.dto.CalcStatus.NOT_STARTED;
+import static ru.sfera.platform.team.api.finances.util.FuncStructConstants.FUNC_POSITION_RELATION_TYPES;
+import static ru.sfera.platform.team.api.finances.util.FuncStructConstants.RESOURCES_ASSIGNMENT_RELATION_TYPES;
+import static ru.sfera.platform.team.api.finances.util.FuncStructConstants.SUPER_SPRINT_END_DATE;
+import static ru.sfera.platform.team.api.finances.util.FuncStructConstants.SUPER_SPRINT_START_DATE;
+
+@Service
+@Slf4j
+@RequiredArgsConstructor
+public class PluginFuncStructureCalcService {
+
+    public static final List<String> CALC_ENTITY_TYPES = List.of("stream", "cluster", "team");
+    private static final int STATIC_DAYS = 1;
+    private static final int WORK_HOURS = 8;
+
+    private static final Set<String> DEFAULT_ENGAGEMENT_FORMATS = Set.of("А", "Б", "А (исключение)", "Б (исключение)", "не применимо");
+    private static final Set<String> SPECIAL_ENGAGEMENT_FORMATS = Set.of("В", "Вк", "Г");
+    public static final String ENGAGEMENT_FORMAT = "engagementFormat";
+
+    private final ThreadLocal<String> topLevelEntityNumber = new ThreadLocal<>();
+    private final Set<String> defaultEngagementFormats = new HashSet<>();
+    private final Set<String> specialEngagementFormats = new HashSet<>();
+
+    private final EntityRepository entityRepository;
+    private final FuncStructCostRepository funcStructCostRepository;
+    protected final RelationPropertiesConverter relationPropertiesConverter;
+    private final FuncStructureCostCalendarService calendarService;
+    private final CustomUserService userService;
+    private final PublicEntityService entityService;
+    private final PluginFuncStructCostMapper funcStructCostMapper;
+    private final PluginFinanceFuncStructProperties financeFuncStructProperties;
+    private final RateHistoryRepository rateHistoryRepository;
+    private final CatalogService catalogService;
+    private final DomainContextAware domainContextAware;
+    private final PathComparator pathComparator = new TeamPathComparator();
+
+    protected boolean isEntityTypeCorrect(String entityTypeCode) {
+        return CALC_ENTITY_TYPES.contains(entityTypeCode);
+    }
+
+    protected boolean isRoleCorrect(String roleCode) {
+        return FUNC_POSITION_RELATION_TYPES.contains(roleCode);
+    }
+
+
+    @Transactional
+    public JpaFuncStructCost blankCost(String entityNumber, Integer year, String superSprintNumber) {
+        var dates = getPeriodDates(year, superSprintNumber);
+        return this.blankCost(entityNumber, dates.periodStartDate(), dates.periodEndDate(), superSprintNumber);
+    }
+
+    @Transactional
+    public JpaFuncStructCost blankCost(String entityNumber, LocalDate start, LocalDate end, String superSprintNumber) {
+        ReadOnlyEntity entity = entityService.getEntity(entityNumber);
+        if (!this.isEntityTypeCorrect(entity.getType().getCode())) {
+            throw new IllegalArgumentException("Расчёт стоимости доступен только для Стрима, Кластера и Команды");
+        }
+        return funcStructCostRepository.save(JpaFuncStructCost.builder()
+                .entityId(entity.getId())
+                .path(entity.getNumber())
+                .createDate(LocalDateTime.now())
+                .startDate(start)
+                .endDate(end)
+                .superSprint(superSprintNumber)
+                .createdById(userService.getUser(AuthenticationExtractor.getPrincipal()).getId())
+                .status(IN_PROGRESS)
+                .calculationId(UUID.randomUUID())
+                .build());
+    }
+
+    @Transactional
+    @Async("delegatingSecurityAsyncTaskExecutor")
+    public void calculate(long funcStructCostId) {
+        JpaFuncStructCost cost = funcStructCostRepository.findById(funcStructCostId).orElseThrow();
+        addEngagementFormatsIfEmpty(defaultEngagementFormats, DEFAULT_ENGAGEMENT_FORMATS);
+        addEngagementFormatsIfEmpty(specialEngagementFormats, SPECIAL_ENGAGEMENT_FORMATS);
+        List<JpaFuncStructCost> costToSave = new ArrayList<>();
+        try (var ignored = domainContextAware.onDefault()) {
+            ReadOnlyEntity entity = entityService.getEntityOptional(cost.getEntityId()).orElseThrow();
+            topLevelEntityNumber.set(entity.getNumber());
+
+            BigDecimal sum = calcEntityAndChildren(
+                    entity,
+                    null,
+                    cost.getStartDate(),
+                    cost.getEndDate(),
+                    cost.getSuperSprint(),
+                    cost.getPath(),
+                    cost.getCalculationId(),
+                    costToSave);
+            cost.setCost(sum);
+            cost.setStatus(DONE);
+            costToSave.addFirst(cost);
+            funcStructCostRepository.saveAll(costToSave);
+        } catch (RestClientException e) {
+            cost.setErrorMessage("Ошибка получения производственного календаря");
+            this.processException(e, cost);
+        } catch (Exception e) {
+            this.processException(e, cost);
+        } finally {
+            topLevelEntityNumber.remove();
+        }
+
+    }
+
+    private void processException(Exception e, JpaFuncStructCost cost) {
+        log.error("Error in calculating funcCost {}", cost.getId());
+        log.error("Exception: ", e);
+        cost.setStatus(ERROR);
+        funcStructCostRepository.save(cost);
+    }
+
+    private BigDecimal calcEntityAndChildren(
+            ReadOnlyEntity entity,
+            ReadOnlyEntity parent,
+            LocalDate periodStartDate,
+            LocalDate periodEndDate,
+            String superSprint,
+            String path,
+            UUID calculationId,
+            List<JpaFuncStructCost> costToSave
+    ) {
+        BigDecimal entitySum = BigDecimal.ZERO;
+        for (ReadOnlyRelation funcPositionRelation : entity.getDirectRelations()) {
+            if (!this.isRoleCorrect(funcPositionRelation.getRelationType().getCode())) {
+                continue;
+            }
+            ReadOnlyEntity relatedEntity = funcPositionRelation.getRelatedEntity();
+            if (isFuncPositionInCorrectStatus(relatedEntity)) {
+                ReadOnlyRelation assignmentRelation = relatedEntity.getDirectRelations().stream()
+                        .filter(relation -> RESOURCES_ASSIGNMENT_RELATION_TYPES.contains(relation.getRelationType().getCode()))
+                        .findFirst()
+                        .orElse(null);
+                if (assignmentRelation != null && !relationPropertiesConverter.getRelationProperty(assignmentRelation.getProperties(), ENGAGEMENT_FORMAT).isEmpty()) {
+                    var engagementFormat = relationPropertiesConverter.getRelationProperty(assignmentRelation.getProperties(), ENGAGEMENT_FORMAT);
+                    var isValidEngagementFormats = !engagementFormat.isEmpty() &&
+                                                   (defaultEngagementFormats.contains(engagementFormat) || specialEngagementFormats.contains(engagementFormat));
+                    if (isValidEngagementFormats) {
+                        entitySum = entitySum.add(
+                                funcPositionPrice(
+                                        relatedEntity,
+                                        entity,
+                                        periodStartDate,
+                                        periodEndDate,
+                                        superSprint,
+                                        path,
+                                        calculationId,
+                                        costToSave,
+                                        engagementFormat
+                                )
+                        );
+                    }
+                } else {
+                    entitySum = entitySum.add(
+                            funcPositionPrice(
+                                    relatedEntity,
+                                    entity,
+                                    periodStartDate,
+                                    periodEndDate,
+                                    superSprint,
+                                    path,
+                                    calculationId,
+                                    costToSave,
+                                    "")
+                    );
+                }
+            }
+        }
+        entitySum = entitySum.add(entityService.findByParent(entity).stream()
+                .map(child -> {
+                    String newPath = "%s.%s".formatted(path, child.getNumber());
+                    return calcEntityAndChildren(child,
+                            entity,
+                            periodStartDate,
+                            periodEndDate,
+                            superSprint,
+                            newPath,
+                            calculationId,
+                            costToSave);
+                })
+                .reduce(BigDecimal.ZERO, BigDecimal::add));
+        if (!entity.getNumber().equals(topLevelEntityNumber.get())) {
+            costToSave.add(JpaFuncStructCost.builder()
+                    .entityId(entity.getId())
+                    .parentId(parent.getId())
+                    .cost(entitySum)
+                    .createDate(LocalDateTime.now())
+                    .createdById(userService.getUser(AuthenticationExtractor.getPrincipal()).getId())
+                    .startDate(periodStartDate)
+                    .endDate(periodEndDate)
+                    .superSprint(superSprint)
+                    .status(DONE)
+                    .path(path)
+                    .calculationId(calculationId)
+                    .build()
+            );
+        }
+        return entitySum;
+    }
+
+    private boolean isFuncPositionInCorrectStatus(ReadOnlyEntity entity) {
+        boolean isPlanned = entity.getCustomFieldsValueByCode("isPlanned") != null &&
+                            (boolean) entity.getCustomFieldsValueByCode("isPlanned");
+        var statusCode = CustomFieldsUtil.getStatusCode(entity);
+        return "funcPosition".equals(entity.getType().getCode())
+               && !financeFuncStructProperties.getNotCollectedFuncPositionStatuses().contains(statusCode)
+               && (!statusCode.equals("draft") || isPlanned);
+    }
+
+    private static boolean isFuncPositionInFixPrice(ReadOnlyEntity entity) {
+        var isFixPrice = entity.getSingleCustomFieldsValueByCode("fixPrice") != null &&
+                         (boolean) entity.getCustomFieldsValueByCode("fixPrice");
+        return "funcPosition".equals(entity.getType().getCode()) && isFixPrice;
+    }
+
+    private BigDecimal funcPositionPrice(
+            ReadOnlyEntity funcPosition,
+            ReadOnlyEntity parent,
+            LocalDate periodStartDate,
+            LocalDate periodEndDate,
+            String superSprint,
+            String path,
+            UUID calculationId,
+            List<JpaFuncStructCost> costToSave,
+            String engagementFormat
+    ) {
+        log.debug("Расчёт стоимости позиции {}", funcPosition.getNumber());
+        log.debug("Период расчёта из запроса: {} - {}", periodStartDate, periodEndDate);
+        LocalDate startDate = periodStartDate;
+        LocalDate endDate = periodEndDate;
+
+        var assignmentRelations = funcPosition.getDirectRelations().stream()
+                .filter(relation -> List.of("internal", "external").contains(relation.getRelationType().getCode()))
+                .findFirst()
+                .orElse(null);
+        BigDecimal share = new BigDecimal(1);
+        if (assignmentRelations != null) {
+            log.debug("Назначение на позицию: {}", assignmentRelations.getRelatedEntity().getNumber());
+            String shareFromRelation = relationPropertiesConverter
+                    .getRelationProperty(assignmentRelations.getProperties(), "share");
+            if (!shareFromRelation.isEmpty()) {
+                share = new BigDecimal(shareFromRelation);
+                log.debug("share из назначения: {}", shareFromRelation);
+            }
+            LocalDate relationStartDate = LocalDate.parse(relationPropertiesConverter
+                    .getRelationProperty(assignmentRelations.getProperties(), "startDate"));
+            if (relationStartDate.isAfter(startDate)) {
+                startDate = relationStartDate;
+                log.debug("startDate из назначения: {}", startDate);
+            }
+            if (funcPosition.getCustomFieldsValueByCode("startDate") != null) {
+                LocalDate positionStartDate = (LocalDate) funcPosition.getCustomFieldsValueByCode("startDate");
+                if (positionStartDate.isAfter(startDate)) {
+                    startDate = positionStartDate;
+                    log.debug("startDate из позиции: {}", startDate);
+                }
+            }
+            var endDateProperty = relationPropertiesConverter.getRelationProperty(assignmentRelations.getProperties(), "endDate");
+            LocalDate relationEndDate = !endDateProperty.isEmpty() ? LocalDate.parse(endDateProperty) : null;
+            if (relationEndDate != null && relationEndDate.isBefore(endDate)) {
+                endDate = relationEndDate;
+                log.debug("endDate из назначения: {}", endDate);
+            }
+            if (funcPosition.getCustomFieldsValueByCode("endDate") != null) {
+                LocalDate positionEndDate = (LocalDate) funcPosition.getCustomFieldsValueByCode("endDate");
+                if (positionEndDate.isBefore(endDate)) {
+                    endDate = positionEndDate;
+                    log.debug("endDate из позиции: {}", endDate);
+                }
+            }
+        } else {
+            log.debug("Назначение на позицию отсутствует");
+            if (funcPosition.getCustomFieldsValueByCode("startDate") != null) {
+                LocalDate positionStartDate = (LocalDate) funcPosition.getCustomFieldsValueByCode("startDate");
+                if (positionStartDate.isAfter(startDate)) {
+                    startDate = positionStartDate;
+                    log.debug("startDate из позиции: {}", startDate);
+                }
+            }
+            if (funcPosition.getCustomFieldsValueByCode("endDate") != null) {
+                LocalDate positionEndDate = (LocalDate) funcPosition.getCustomFieldsValueByCode("endDate");
+                if (positionEndDate.isBefore(endDate)) {
+                    endDate = positionEndDate;
+                    log.debug("endDate из позиции: {}", endDate);
+                }
+            }
+        }
+        if (startDate.isAfter(periodEndDate) || endDate.isBefore(periodStartDate)) {
+            log.debug("Дата назначения/позиции не входит в запрошенный период, стоимость позиции равна нулю");
+            costToSave.add(JpaFuncStructCost.builder()
+                    .entityId(funcPosition.getId())
+                    .parentId(parent.getId())
+                    .rate(BigDecimal.ZERO)
+                    .share(share)
+                    .workDays(0)
+                    .workHours(WORK_HOURS)
+                    .utilizationRate(financeFuncStructProperties.getUtilizationRate())
+                    .cost(BigDecimal.ZERO)
+                    .createDate(LocalDateTime.now())
+                    .createdById(userService.getUser(AuthenticationExtractor.getPrincipal()).getId())
+                    .startDate(periodStartDate)
+                    .endDate(periodEndDate)
+                    .superSprint(superSprint)
+                    .status(DONE)
+                    .path("%s.%s".formatted(path, funcPosition.getNumber()))
+                    .calculationId(calculationId)
+                    .build()
+            );
+            return BigDecimal.ZERO;
+        }
+        var rate = calculateResourceRate(assignmentRelations, startDate, endDate);
+        log.debug("rate = {}", rate);
+        int workDays = rate != null ? STATIC_DAYS : calendarService.getWorkDays(startDate, endDate);
+        log.debug("workDays = {}", workDays);
+
+        if (rate == null) {
+            Object plannedRate = funcPosition.getCustomFieldsValueByCode("plannedRate");
+            if (plannedRate != null) {
+                rate = new BigDecimal(plannedRate.toString());
+                log.debug("rate = plannedRate = {}", rate);
+            }
+        }
+        if (rate == null) {
+            rate = BigDecimal.ZERO;
+        }
+
+        var isFuncPositionInFixPrice = isFuncPositionInFixPrice(funcPosition);
+        BigDecimal positionCost = specialEngagementFormats.contains(engagementFormat) || isFuncPositionInFixPrice
+                ? BigDecimal.ZERO
+                : rate.multiply(share)
+                .multiply(new BigDecimal(workDays))
+                .multiply(BigDecimal.valueOf(WORK_HOURS))
+                .multiply(financeFuncStructProperties.getUtilizationRate());
+        if (positionCost.equals(BigDecimal.ZERO)) {
+            log.debug("Стоимость позиции равна нулю, engagementFormat = {}, isFuncPositionInFixPrice = {}",
+                    engagementFormat, isFuncPositionInFixPrice);
+        } else {
+            log.debug("Стоимость позиции = {} * {} * {} * {} * {} = {}",
+                    rate, share, workDays, WORK_HOURS, financeFuncStructProperties.getUtilizationRate(), positionCost);
+        }
+
+        costToSave.add(JpaFuncStructCost.builder()
+                .entityId(funcPosition.getId())
+                .parentId(parent.getId())
+                .rate(rate)
+                .share(share)
+                .workDays(workDays)
+                .workHours(WORK_HOURS)
+                .utilizationRate(financeFuncStructProperties.getUtilizationRate())
+                .cost(positionCost)
+                .createDate(LocalDateTime.now())
+                .createdById(userService.getUser(AuthenticationExtractor.getPrincipal()).getId())
+                .startDate(periodStartDate)
+                .endDate(periodEndDate)
+                .superSprint(superSprint)
+                .status(DONE)
+                .path("%s.%s".formatted(path, funcPosition.getNumber()))
+                .calculationId(calculationId)
+                .build()
+        );
+        return positionCost;
+    }
+
+
+    private BigDecimal calculateResourceRate(ReadOnlyRelation psnToRelation, LocalDate startDate, LocalDate endDate) {
+        if (psnToRelation == null) {
+            log.debug("Назначение не найдено");
+            return null;
+        }
+        var rateHistories = rateHistoryRepository.findRateHistoryByDatesAndAssignmentId(psnToRelation.getId(), startDate, endDate);
+        if (rateHistories.isEmpty()) {
+            log.debug("Пустая история ставок, rate = null");
+            return null;
+        }
+        var nonWorkingMap = initNonWorkingDaysMap(startDate, endDate);
+        if (nonWorkingMap.isEmpty()) {
+            log.debug("nonWorkingMap.isEmpty(),  rate = null");
+            return null;
+        }
+        return rateHistories
+                .stream()
+                .map(rateHistory -> {
+                    var rateStart = rateHistory.getStartDate().isBefore(startDate) ? startDate : rateHistory.getStartDate();
+                    var rateEnd = rateHistory.getEndDate() == null || rateHistory.getEndDate().isAfter(endDate) ? endDate : rateHistory.getEndDate();
+                    long workingDaysCount = rateStart.datesUntil(rateEnd.plusDays(1))
+                            .filter(date -> !isNonWorkingDay(date, nonWorkingMap))
+                            .count();
+                    return Optional.ofNullable(rateHistory.getRate()).orElse(BigDecimal.ZERO).multiply(BigDecimal.valueOf(workingDaysCount));
+                })
+                .reduce(BigDecimal::add)
+                .orElse(null);
+    }
+
+
+    private boolean isNonWorkingDay(LocalDate date, Map<Integer, Set<Integer>> nonWorkingMap) {
+        var days = nonWorkingMap.get(date.getMonthValue());
+        return days != null && days.contains(date.getDayOfMonth());
+    }
+
+    private Map<Integer, Set<Integer>> initNonWorkingDaysMap(LocalDate startDate, LocalDate endDate) {
+        return calendarService.getNonWorkingDays(startDate, endDate)
+                .stream()
+                .collect(
+                        Collectors.toMap(
+                                Month::getMonth,
+                                month -> month.getDays().stream()
+                                        .filter(day -> !day.getIsWorking())
+                                        .map(Day::getDate)
+                                        .map(LocalDate::getDayOfMonth)
+                                        .collect(toSet()),
+                                (existing, replacement) -> existing,
+                                HashMap::new
+                        )
+                );
+    }
+
+    private void addEngagementFormatsIfEmpty(Set<String> expectedSet, Set<String> formatsName) {
+        if (expectedSet.isEmpty()) {
+            String nameInQuery = formatsName.stream().map("'%s'"::formatted)
+                    .collect(Collectors.joining(", ", "(", ")"));
+            expectedSet.addAll(
+                    catalogService.getCatalogByType(ENGAGEMENT_FORMAT, "name in %s and archivalSign = false".formatted(nameInQuery), Pageable.unpaged())
+                            .stream()
+                            .map(Entity::getNumber)
+                            .filter(Objects::nonNull)
+                            .toList()
+            );
+        }
+    }
+
+    @Transactional
+    public List<List<JpaFuncStructCost>> getHierarchyCost(String entityNumber, Integer year, String superSprintNumber) {
+        ReadOnlyEntity entity = entityRepository.findByNumber(entityNumber).orElseThrow();
+        List<JpaFuncStructCost> cost;
+        if (year == null && superSprintNumber == null) {
+            cost = funcStructCostRepository.findByEntityId(entity.getId());
+            if (cost == null) {
+                return List.of(getEmptyCalculation(entity.getId(), null, null));
+            }
+        } else {
+            var dates = getPeriodDates(year, superSprintNumber);
+            cost = funcStructCostRepository.findByEntityIdAndStartDateAndEndDate(
+                    entity.getId(),
+                    dates.periodStartDate(),
+                    dates.periodEndDate()
+            );
+            if (cost == null) {
+                return List.of(getEmptyCalculation(entity.getId(), dates.periodStartDate(), dates.periodEndDate()));
+            }
+        }
+        return this.getHierarchyCostInternal(entityNumber, cost);
+    }
+
+
+
+    public List<JpaFuncStructCost> getHierarchyCost(String entityNumber, UUID calculationId) {
+        List<JpaFuncStructCost> allByCalculationId = funcStructCostRepository.findAllByCalculationId(calculationId);
+        if (allByCalculationId == null) {
+            return List.of(JpaFuncStructCost.builder()
+                    .status(NOT_STARTED)
+                    .calculationId(calculationId)
+                    .build());
+        }
+        ReadOnlyEntity entity = entityService.getEntity(entityNumber);
+        allByCalculationId.sort(Comparator.comparing(JpaFuncStructCost::getPath, this.getComparator()));
+        if (entityNumber != null && !allByCalculationId.getFirst().getEntityId().equals(entity.getId())) {
+            return extractChild(entityNumber, allByCalculationId);
+        }
+        return allByCalculationId;
+    }
+
+    private List<JpaFuncStructCost> extractChild(String entityNumber, List<JpaFuncStructCost> allByCalculationId) {
+        return allByCalculationId.stream()
+                .filter(funcStructCost -> funcStructCost.getPath().contains(entityNumber))
+                .collect(Collectors.toList());
+    }
+
+    @Transactional
+    public FuncStructCostGroupedDto removeHierarchy(UUID calculationId) {
+        List<JpaFuncStructCost> allByCalculationId = funcStructCostRepository.findAllByCalculationId(calculationId);
+        funcStructCostRepository.deleteAll(allByCalculationId);
+        List<JpaFuncStructCost> emptyCalculation = getEmptyCalculation(
+                allByCalculationId.getFirst().getEntityId(),
+                allByCalculationId.getFirst().getStartDate(),
+                allByCalculationId.getFirst().getEndDate()
+        );
+        return getFuncStructCostGroupedDto(emptyCalculation);
+    }
+
+    @Transactional(readOnly = true)
+    public FuncStructCostGroupedDto getHierarchyCostDto(String entityNumber, UUID calculationId) {
+        var hierarchyCost = getHierarchyCost(entityNumber, calculationId);
+        return getFuncStructCostGroupedDto(hierarchyCost);
+    }
+
+
+
+    @Transactional(readOnly = true)
+    public List<FuncStructCostGroupedDto> getHierarchyCostDto(String entityNumber, Integer year, String superSprintNumber) {
+        var hierarchyCost = getHierarchyCost(entityNumber, year, superSprintNumber);
+        return getHierarchyCostInternal(hierarchyCost);
+    }
+
+
+    private List<List<JpaFuncStructCost>> getHierarchyCostInternal(String entityNumber, List<JpaFuncStructCost> cost) {
+        List<UUID> calculationIds = cost.stream().map(JpaFuncStructCost::getCalculationId).toList();
+        var allByCalculationId = funcStructCostRepository.findAllByCalculationIdIn(calculationIds)
+                .stream()
+                .collect(Collectors.groupingBy(JpaFuncStructCost::getCalculationId))
+                .values();
+        allByCalculationId.forEach((value) ->
+                value.sort(Comparator.comparing(JpaFuncStructCost::getPath, this.getComparator())));
+        return allByCalculationId.stream().map(costs -> extractChild(entityNumber, costs)).toList();
+    }
+
+
+    private List<FuncStructCostGroupedDto> getHierarchyCostInternal( List<List<JpaFuncStructCost>> hierarchyCost) {
+        Set<Long> entityIds = hierarchyCost.stream().flatMap(Collection::stream)
+                .flatMap(fsc -> Stream.of(fsc.getEntityId(), fsc.getParentId()))
+                .filter(Objects::nonNull)
+                .collect(Collectors.toSet());
+        Map<Long, ReadOnlyEntity> entityMap = entityRepository.findByIdIn(entityIds)
+                .stream()
+                .collect(Collectors.toMap(ReadOnlyEntity::getId, Function.identity()));
+        User user = userService.getUser(AuthenticationExtractor.getPrincipal());
+        return hierarchyCost
+                .stream()
+                .map(costs -> funcStructCostMapper.toGroupedDto(costs, entityMap, user))
+                .collect(Collectors.toList());
+    }
+
+
+    public FuncStructurePeriodDates getPeriodDates(
+            Integer year,
+            String superSprintNumber
+    ) {
+        Entity superSprint = null;
+        if (superSprintNumber != null) {
+            superSprint = entityRepository.findByNumber(superSprintNumber).orElseThrow();
+        }
+        LocalDate periodStartDate = superSprint != null
+                ? (LocalDate) superSprint.getCustomFieldsValueByCode(SUPER_SPRINT_START_DATE)
+                : LocalDate.of(year, 1, 1);
+        LocalDate periodEndDate = superSprint != null
+                ? (LocalDate) superSprint.getCustomFieldsValueByCode(SUPER_SPRINT_END_DATE)
+                : LocalDate.of(year, 12, 31);
+        return new FuncStructurePeriodDates(periodStartDate, periodEndDate);
+    }
+
+    private FuncStructCostGroupedDto getFuncStructCostGroupedDto(List<JpaFuncStructCost> hierarchyCost) {
+        Set<Long> entityIds = hierarchyCost
+                .stream()
+                .flatMap(fsc -> Stream.of(fsc.getEntityId(), fsc.getParentId()))
+                .filter(Objects::nonNull)
+                .collect(Collectors.toSet());
+        Map<Long, ReadOnlyEntity> entityMap = entityRepository.findByIdIn(entityIds)
+                .stream()
+                .collect(Collectors.toMap(ReadOnlyEntity::getId, Function.identity()));
+        User user = userService.getUser(AuthenticationExtractor.getPrincipal());
+        return funcStructCostMapper.toGroupedDto(hierarchyCost, entityMap, user);
+    }
+
+    private List<JpaFuncStructCost> getEmptyCalculation(Long entityId, LocalDate startDate, LocalDate endDate) {
+        return List.of(JpaFuncStructCost.builder()
+                .entityId(entityId)
+                .createdById(userService.getUser(AuthenticationExtractor.getPrincipal()).getId())
+                .startDate(startDate)
+                .endDate(endDate)
+                .status(NOT_STARTED)
+                .build());
+    }
+
+
+    protected PathComparator getComparator() {
+        return pathComparator;
+    }
+}

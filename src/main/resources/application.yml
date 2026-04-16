@@ -1,0 +1,12 @@
+sfera:
+  calendar:
+    max-attempts: ${SERVICE_PPHM_CALENDAR_RETRY_MAX_ATTEMPTS:3}
+    max-delay: ${SERVICE_PPHM_CALENDAR_RETRY_MAX_DELAY:600}
+ru:
+  sfera:
+    platform:
+      finance:
+        func-struct:
+          utilization-rate: ${CONFIG_FUNC_STRUCT_UTILIZATION_RATE:0.92}
+          not-collected-func-position-statuses: ${NOT_COLLECTED_FUNC_POSITION_STATUSES:draft,archive}
+
