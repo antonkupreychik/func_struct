@@ -44,10 +44,10 @@ ext.getBuildProperty = { key ->
 
 if (getBuildProperty("mavenProxyRepositories")) {
     repositories {
-        mavenLocal()
-        getBuildProperty("mavenProxyRepositories").toString().tokenize(';').each { value ->
+        mavenCentral()
+        getBuildProperty("mavenProxyRepositories").toString().tokenize(';').each { repo ->
             maven {
-                url value
+                url getBuildProperty("mavenProxyUrl").toString() + '/repository/' + repo + '/'
                 if (getBuildProperty("mavenProxyUser")) {
                     credentials {
                         username getBuildProperty("mavenProxyUser").toString()
