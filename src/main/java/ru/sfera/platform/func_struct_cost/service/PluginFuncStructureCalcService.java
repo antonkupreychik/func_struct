@@ -98,7 +98,7 @@ public class PluginFuncStructureCalcService {
 
 
     @Transactional
-    public JpaFuncStructCost blankCost(String entityNumber, Integer year, String superSprintNumber) {
+    public JpaFuncStructCost blankCost(String entityNumber, Integer year, String superSprintNumber, boolean includeTechSprint) {
         var dates = getPeriodDates(year, superSprintNumber);
         return this.blankCost(entityNumber, dates.periodStartDate(), dates.periodEndDate(), superSprintNumber);
     }
