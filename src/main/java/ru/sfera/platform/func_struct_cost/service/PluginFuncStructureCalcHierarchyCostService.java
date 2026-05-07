@@ -100,8 +100,9 @@ public class PluginFuncStructureCalcHierarchyCostService {
                     List<JpaFuncStructCost> hierarchy = byCalculationId
                             .getOrDefault(root.getCalculationId(), List.of(root));
                     hierarchy.sort(Comparator.comparing(JpaFuncStructCost::getPath, getComparator()));
+                    Map<String, String> periodNames = resolvePeriodNames(hierarchy);
                     return funcStructCostMapper.toGroupedDto(
-                            extractChild(entityNumber, hierarchy), entityMap, user);
+                            extractChild(entityNumber, hierarchy), entityMap, periodNames, user);
                 })
                 .toList();
 
@@ -112,6 +113,16 @@ public class PluginFuncStructureCalcHierarchyCostService {
         return allByCalculationId.stream()
                 .filter(funcStructCost -> funcStructCost.getPath().contains(entityNumber))
                 .collect(Collectors.toList());
+    }
+
+    private Map<String, String> resolvePeriodNames(List<JpaFuncStructCost> costs) {
+        return costs.stream()
+                .map(JpaFuncStructCost::getSuperSprint)
+                .filter(Objects::nonNull)
+                .distinct()
+                .flatMap(sprintNumber -> entityRepository.findByNumber(sprintNumber).stream()
+                        .map(entity -> Map.entry(sprintNumber, entity.getName())))
+                .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue, (a, b) -> a));
     }
 
     protected PathComparator getComparator() {

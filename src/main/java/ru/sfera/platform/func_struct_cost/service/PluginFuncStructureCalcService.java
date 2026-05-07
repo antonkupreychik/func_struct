@@ -346,8 +346,8 @@ public class PluginFuncStructureCalcService {
                     .parentId(parent.getId())
                     .rate(BigDecimal.ZERO)
                     .share(share)
-                    .workDays(0)
-                    .workHours(WORK_HOURS)
+                    .workDays(BigDecimal.ZERO)
+                    .workHours(BigDecimal.valueOf(WORK_HOURS))
                     .utilizationRate(financeFuncStructProperties.getUtilizationRate())
                     .cost(BigDecimal.ZERO)
                     .createDate(LocalDateTime.now())
@@ -398,8 +398,8 @@ public class PluginFuncStructureCalcService {
                 .parentId(parent.getId())
                 .rate(rate)
                 .share(share)
-                .workDays(workDays)
-                .workHours(WORK_HOURS)
+                .workDays(BigDecimal.valueOf(workDays))
+                .workHours(BigDecimal.valueOf(WORK_HOURS))
                 .utilizationRate(financeFuncStructProperties.getUtilizationRate())
                 .cost(positionCost)
                 .createDate(LocalDateTime.now())
@@ -579,7 +579,7 @@ public class PluginFuncStructureCalcService {
         User user = userService.getUser(AuthenticationExtractor.getPrincipal());
         return hierarchyCost
                 .stream()
-                .map(costs -> funcStructCostMapper.toGroupedDto(costs, entityMap, user))
+                .map(costs -> funcStructCostMapper.toGroupedDto(costs, entityMap, Map.of(), user))
                 .collect(Collectors.toList());
     }
 
@@ -610,8 +610,15 @@ public class PluginFuncStructureCalcService {
         Map<Long, ReadOnlyEntity> entityMap = entityRepository.findByIdIn(entityIds)
                 .stream()
                 .collect(Collectors.toMap(ReadOnlyEntity::getId, Function.identity()));
+        Map<String, String> periodNames = hierarchyCost.stream()
+                .map(JpaFuncStructCost::getSuperSprint)
+                .filter(Objects::nonNull)
+                .distinct()
+                .flatMap(sprintNumber -> entityRepository.findByNumber(sprintNumber).stream()
+                        .map(entity -> Map.entry(sprintNumber, entity.getName())))
+                .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue, (a, b) -> a));
         User user = userService.getUser(AuthenticationExtractor.getPrincipal());
-        return funcStructCostMapper.toGroupedDto(hierarchyCost, entityMap, user);
+        return funcStructCostMapper.toGroupedDto(hierarchyCost, entityMap, periodNames, user);
     }
 
     private List<JpaFuncStructCost> getEmptyCalculation(Long entityId, LocalDate startDate, LocalDate endDate) {
