@@ -100,11 +100,13 @@ public class PluginFuncStructureCalcService {
     @Transactional
     public JpaFuncStructCost blankCost(String entityNumber, Integer year, String superSprintNumber, boolean includeTechSprint) {
         var dates = getPeriodDates(year, superSprintNumber);
-        return this.blankCost(entityNumber, dates.periodStartDate(), dates.periodEndDate(), superSprintNumber);
+        return this.blankCost(entityNumber, dates.periodStartDate(), dates.periodEndDate(),
+                superSprintNumber, year, includeTechSprint);
     }
 
     @Transactional
-    public JpaFuncStructCost blankCost(String entityNumber, LocalDate start, LocalDate end, String superSprintNumber) {
+    public JpaFuncStructCost blankCost(String entityNumber, LocalDate start, LocalDate end,
+                                       String superSprintNumber, Integer year, Boolean includeTechSprint) {
         ReadOnlyEntity entity = entityService.getEntity(entityNumber);
         if (!this.isEntityTypeCorrect(entity.getType().getCode())) {
             throw new IllegalArgumentException("Расчёт стоимости доступен только для Стрима, Кластера и Команды");
@@ -116,6 +118,8 @@ public class PluginFuncStructureCalcService {
                 .startDate(start)
                 .endDate(end)
                 .superSprint(superSprintNumber)
+                .year(year)
+                .includeTechSprint(includeTechSprint)
                 .createdById(userService.getUser(AuthenticationExtractor.getPrincipal()).getId())
                 .status(IN_PROGRESS)
                 .calculationId(UUID.randomUUID())
@@ -139,6 +143,8 @@ public class PluginFuncStructureCalcService {
                     cost.getStartDate(),
                     cost.getEndDate(),
                     cost.getSuperSprint(),
+                    cost.getYear(),
+                    cost.getIncludeTechSprint(),
                     cost.getPath(),
                     cost.getCalculationId(),
                     costToSave);
@@ -160,8 +166,29 @@ public class PluginFuncStructureCalcService {
     private void processException(Exception e, JpaFuncStructCost cost) {
         log.error("Error in calculating funcCost {}", cost.getId());
         log.error("Exception: ", e);
-        cost.setStatus(ERROR);
-        funcStructCostRepository.save(cost);
+
+        UUID calculationId = cost.getCalculationId();
+        String errorMessage = cost.getErrorMessage();
+
+        // ТЗ 3.5: при ошибке проставить status=ERROR на всех строках с этим calculation_id
+        // и записать туда же error_message.
+        List<JpaFuncStructCost> related = calculationId != null
+                ? funcStructCostRepository.findAllByCalculationId(calculationId)
+                : List.of();
+
+        if (related == null || related.isEmpty()) {
+            cost.setStatus(ERROR);
+            funcStructCostRepository.save(cost);
+            return;
+        }
+
+        related.forEach(row -> {
+            row.setStatus(ERROR);
+            if (errorMessage != null) {
+                row.setErrorMessage(errorMessage);
+            }
+        });
+        funcStructCostRepository.saveAll(related);
     }
 
     private BigDecimal calcEntityAndChildren(
@@ -170,6 +197,8 @@ public class PluginFuncStructureCalcService {
             LocalDate periodStartDate,
             LocalDate periodEndDate,
             String superSprint,
+            Integer year,
+            Boolean includeTechSprint,
             String path,
             UUID calculationId,
             List<JpaFuncStructCost> costToSave
@@ -197,6 +226,8 @@ public class PluginFuncStructureCalcService {
                                         periodStartDate,
                                         periodEndDate,
                                         superSprint,
+                                        year,
+                                        includeTechSprint,
                                         path,
                                         calculationId,
                                         costToSave,
@@ -212,6 +243,8 @@ public class PluginFuncStructureCalcService {
                                     periodStartDate,
                                     periodEndDate,
                                     superSprint,
+                                    year,
+                                    includeTechSprint,
                                     path,
                                     calculationId,
                                     costToSave,
@@ -228,6 +261,8 @@ public class PluginFuncStructureCalcService {
                             periodStartDate,
                             periodEndDate,
                             superSprint,
+                            year,
+                            includeTechSprint,
                             newPath,
                             calculationId,
                             costToSave);
@@ -243,6 +278,8 @@ public class PluginFuncStructureCalcService {
                     .startDate(periodStartDate)
                     .endDate(periodEndDate)
                     .superSprint(superSprint)
+                    .year(year)
+                    .includeTechSprint(includeTechSprint)
                     .status(DONE)
                     .path(path)
                     .calculationId(calculationId)
@@ -273,6 +310,8 @@ public class PluginFuncStructureCalcService {
             LocalDate periodStartDate,
             LocalDate periodEndDate,
             String superSprint,
+            Integer year,
+            Boolean includeTechSprint,
             String path,
             UUID calculationId,
             List<JpaFuncStructCost> costToSave,
@@ -355,6 +394,8 @@ public class PluginFuncStructureCalcService {
                     .startDate(periodStartDate)
                     .endDate(periodEndDate)
                     .superSprint(superSprint)
+                    .year(year)
+                    .includeTechSprint(includeTechSprint)
                     .status(DONE)
                     .path("%s.%s".formatted(path, funcPosition.getNumber()))
                     .calculationId(calculationId)
@@ -407,6 +448,8 @@ public class PluginFuncStructureCalcService {
                 .startDate(periodStartDate)
                 .endDate(periodEndDate)
                 .superSprint(superSprint)
+                .year(year)
+                .includeTechSprint(includeTechSprint)
                 .status(DONE)
                 .path("%s.%s".formatted(path, funcPosition.getNumber()))
                 .calculationId(calculationId)

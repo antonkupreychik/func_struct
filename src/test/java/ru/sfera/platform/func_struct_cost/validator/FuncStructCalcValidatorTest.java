@@ -15,6 +15,7 @@ import ru.sfera.platform.readonly.entity.ReadOnlyEntityType;
 import ru.sfera.platform.team.api.common.service.CatalogService;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -117,7 +118,7 @@ class FuncStructCalcValidatorTest {
     @Test
     void shouldPass_whenSuperSprintFoundInCatalog() {
         mockValidEntity("ENTITY-1");
-        doReturn(new PageImpl<>(List.of(mockCatalogEntity())))
+        doReturn(new PageImpl<>(List.of(mockCatalogEntityWithName("1-й квартал 2025 года - 01.01.25 - 31.03.25"))))
                 .when(catalogService).getCatalogByType(
                         eq("superSprint"),
                         eq("name = '1-й квартал 2025 года - 01.01.25 - 31.03.25'"),
@@ -130,11 +131,10 @@ class FuncStructCalcValidatorTest {
     @Test
     void shouldThrow_whenYearNotFoundInCatalog() {
         mockValidEntity("ENTITY-1");
-        doReturn(new PageImpl<>(List.of()))
-                .when(catalogService).getCatalogByType(
-                        eq("year"),
-                        eq("name = '2025'"),
-                        any(Pageable.class));
+        doReturn(Map.of(
+                "CATALOG-1", mockCatalogEntityWithName("2024"),
+                "CATALOG-2", mockCatalogEntityWithName("2026")
+        )).when(catalogService).getCatalogByType("year");
 
         var ex = assertThrows(ValidationException.class,
                 () -> validator.validateCalculationRequest("ENTITY-1", 2025, null));
@@ -144,13 +144,24 @@ class FuncStructCalcValidatorTest {
     }
 
     @Test
+    void shouldThrow_whenYearCatalogIsEmpty() {
+        mockValidEntity("ENTITY-1");
+        doReturn(Map.of()).when(catalogService).getCatalogByType("year");
+
+        var ex = assertThrows(ValidationException.class,
+                () -> validator.validateCalculationRequest("ENTITY-1", 2025, null));
+
+        assertEquals("Не найден год", ex.getHeader());
+    }
+
+    @Test
     void shouldPass_whenYearFoundInCatalog() {
         mockValidEntity("ENTITY-1");
-        doReturn(new PageImpl<>(List.of(mockCatalogEntity())))
-                .when(catalogService).getCatalogByType(
-                        eq("year"),
-                        eq("name = '2025'"),
-                        any(Pageable.class));
+        doReturn(Map.of(
+                "CATALOG-1", mockCatalogEntityWithName("2024"),
+                "CATALOG-2", mockCatalogEntityWithName("2025"),
+                "CATALOG-3", mockCatalogEntityWithName("2026")
+        )).when(catalogService).getCatalogByType("year");
 
         assertDoesNotThrow(() -> validator.validateCalculationRequest("ENTITY-1", 2025, null));
     }
@@ -168,7 +179,9 @@ class FuncStructCalcValidatorTest {
         return entity;
     }
 
-    private Entity mockCatalogEntity() {
-        return mock(Entity.class);
+    private Entity mockCatalogEntityWithName(String name) {
+        var entity = mock(Entity.class);
+        doReturn(name).when(entity).getName();
+        return entity;
     }
 }

@@ -70,9 +70,9 @@ public class FuncStructureCalcPluginController {
     public ResponseEntity<JpaFuncStructCost> getCalculations(
             @Parameter(description = "Номер сущности (стрим, кластер или команда)", required = true, example = "STREAM-1")
             @RequestParam("entityNumber") String entityNumber,
-            @Parameter(description = "Год расчёта. Передаётся либо год, либо суперспринт", example = "2025")
+            @Parameter(description = "Год расчёта. Передаётся либо год, либо суперспринт", example = "2026")
             @RequestParam(name = "year", required = false) Integer year,
-            @Parameter(description = "Название суперспринта. Передаётся либо год, либо суперспринт", example = "1-й квартал 2025 года - 01.01.25 - 31.03.25")
+            @Parameter(description = "Номер суперспринта. Передаётся либо год, либо суперспринт", example = "CATALOG-123")
             @RequestParam(name = "superSprintNumber", required = false) String superSprintNumber,
             @Parameter(description = "Включать ли технический спринт в расчёт", example = "false")
             @RequestParam(name = "includeTechSprint", required = false) boolean includeTechSprint
