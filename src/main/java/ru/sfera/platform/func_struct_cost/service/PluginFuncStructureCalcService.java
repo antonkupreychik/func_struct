@@ -33,6 +33,7 @@ import ru.sfera.platform.team.api.security.utils.AuthenticationExtractor;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
@@ -71,6 +72,15 @@ public class PluginFuncStructureCalcService {
     private static final Set<String> SPECIAL_ENGAGEMENT_FORMATS = Set.of("В", "Вк", "Г");
     public static final String ENGAGEMENT_FORMAT = "engagementFormat";
 
+
+    private static final String YEAR_TYPE = "year";
+    private static final String TECH_SPRINT_START_DATE = "techSprintStartDate";
+    private static final String TECH_SPRINT_END_DATE = "techSprintEndDate";
+    private static final String FIRST_TECH_SPRINT_START_DATE = "firstTechSprintStartDate";
+    private static final String FIRST_TECH_SPRINT_END_DATE = "firstTechSprintEndDate";
+    private static final String LAST_TECH_SPRINT_START_DATE = "lastTechSprintStartDate";
+    private static final String LAST_TECH_SPRINT_END_DATE = "lastTechSprintEndDate";
+
     private final ThreadLocal<String> topLevelEntityNumber = new ThreadLocal<>();
     private final Set<String> defaultEngagementFormats = new HashSet<>();
     private final Set<String> specialEngagementFormats = new HashSet<>();
@@ -99,7 +109,7 @@ public class PluginFuncStructureCalcService {
 
     @Transactional
     public JpaFuncStructCost blankCost(String entityNumber, Integer year, String superSprintNumber, boolean includeTechSprint) {
-        var dates = getPeriodDates(year, superSprintNumber);
+        var dates = getPeriodDates(year, superSprintNumber, includeTechSprint);
         return this.blankCost(entityNumber, dates.periodStartDate(), dates.periodEndDate(),
                 superSprintNumber, year, includeTechSprint);
     }
@@ -627,21 +637,150 @@ public class PluginFuncStructureCalcService {
     }
 
 
+    /**
+     * Рассчитывает период расчёта стоимости в соответствии с ТЗ POST 3.2.
+     *
+     * <p>Сценарий A — суперспринт:
+     * <ul>
+     *   <li>Если {@code includeTechSprint=true} И на суперспринте заполнены оба поля
+     *       {@code techSprintStartDate} и {@code techSprintEndDate} — берём
+     *       {@code start = min(superSprintStartDate, techSprintStartDate)},
+     *       {@code end = max(superSprintEndDate, techSprintEndDate)}.</li>
+     *   <li>Иначе — {@code start = superSprintStartDate}, {@code end = superSprintEndDate}.</li>
+     * </ul>
+     *
+     * <p>Сценарий B — год:
+     * <ul>
+     *   <li>Если {@code includeTechSprint=true} — {@code start = firstTechSprintStartDate},
+     *       {@code end = lastTechSprintEndDate}.</li>
+     *   <li>Иначе — {@code start = firstTechSprintEndDate + 1 день},
+     *       {@code end = lastTechSprintStartDate - 1 день}.</li>
+     * </ul>
+     *
+     * <p>Поля {@code techSprintStartDate}/{@code techSprintEndDate} на суперспринте имеют
+     * тип STRING и парсятся как ISO {@code yyyy-MM-dd}; пустые/невалидные строки
+     * трактуются как «не заполнено».
+     *
+     * @throws IllegalArgumentException если оба параметра пусты, год не найден
+     *                                  в справочнике, или у года не заполнены требуемые
+     *                                  даты технических спринтов.
+     */
     public FuncStructurePeriodDates getPeriodDates(
             Integer year,
-            String superSprintNumber
+            String superSprintNumber,
+            boolean includeTechSprint
     ) {
-        Entity superSprint = null;
         if (superSprintNumber != null) {
-            superSprint = entityRepository.findByNumber(superSprintNumber).orElseThrow();
+            return resolvePeriodForSuperSprint(superSprintNumber, includeTechSprint);
         }
-        LocalDate periodStartDate = superSprint != null
-                ? (LocalDate) superSprint.getCustomFieldsValueByCode(SUPER_SPRINT_START_DATE)
-                : LocalDate.of(year, 1, 1);
-        LocalDate periodEndDate = superSprint != null
-                ? (LocalDate) superSprint.getCustomFieldsValueByCode(SUPER_SPRINT_END_DATE)
-                : LocalDate.of(year, 12, 31);
-        return new FuncStructurePeriodDates(periodStartDate, periodEndDate);
+        if (year != null) {
+            return resolvePeriodForYear(year, includeTechSprint);
+        }
+        throw new IllegalArgumentException(
+                "Не указан период расчёта: должен быть передан year или superSprintNumber");
+    }
+
+    /**
+     * @deprecated сохранено для совместимости со старым внутренним методом
+     * {@link #getHierarchyCost(String, Integer, String)}; новые вызовы должны использовать
+     * перегрузку с явным {@code includeTechSprint}. Делегирует с {@code includeTechSprint=false}.
+     */
+    @Deprecated
+    public FuncStructurePeriodDates getPeriodDates(Integer year, String superSprintNumber) {
+        return getPeriodDates(year, superSprintNumber, false);
+    }
+
+    private FuncStructurePeriodDates resolvePeriodForSuperSprint(String superSprintNumber, boolean includeTechSprint) {
+        Entity superSprint = entityRepository.findByNumber(superSprintNumber).orElseThrow(
+                () -> new IllegalArgumentException("Суперспринт не найден: " + superSprintNumber));
+
+        LocalDate sprintStart = (LocalDate) superSprint.getCustomFieldsValueByCode(SUPER_SPRINT_START_DATE);
+        LocalDate sprintEnd = (LocalDate) superSprint.getCustomFieldsValueByCode(SUPER_SPRINT_END_DATE);
+
+        if (!includeTechSprint) {
+            return new FuncStructurePeriodDates(sprintStart, sprintEnd);
+        }
+
+        LocalDate techStart = parseStringDate(superSprint, TECH_SPRINT_START_DATE);
+        LocalDate techEnd = parseStringDate(superSprint, TECH_SPRINT_END_DATE);
+
+        // ТЗ 3.2: применяем тех. спринт только когда заполнены ОБА поля
+        if (techStart == null || techEnd == null) {
+            return new FuncStructurePeriodDates(sprintStart, sprintEnd);
+        }
+        return new FuncStructurePeriodDates(
+                minOf(sprintStart, techStart),
+                maxOf(sprintEnd, techEnd)
+        );
+    }
+
+    private FuncStructurePeriodDates resolvePeriodForYear(Integer year, boolean includeTechSprint) {
+        Entity yearEntity = findYearEntity(year);
+
+        LocalDate firstStart = (LocalDate) yearEntity.getCustomFieldsValueByCode(FIRST_TECH_SPRINT_START_DATE);
+        LocalDate firstEnd = (LocalDate) yearEntity.getCustomFieldsValueByCode(FIRST_TECH_SPRINT_END_DATE);
+        LocalDate lastStart = (LocalDate) yearEntity.getCustomFieldsValueByCode(LAST_TECH_SPRINT_START_DATE);
+        LocalDate lastEnd = (LocalDate) yearEntity.getCustomFieldsValueByCode(LAST_TECH_SPRINT_END_DATE);
+
+        if (includeTechSprint) {
+            if (firstStart == null || lastEnd == null) {
+                throw new IllegalArgumentException(
+                        "В справочнике year для %d не заполнены даты технических спринтов "
+                        + "(firstTechSprintStartDate / lastTechSprintEndDate)".formatted(year));
+            }
+            return new FuncStructurePeriodDates(firstStart, lastEnd);
+        }
+
+        if (firstEnd == null || lastStart == null) {
+            throw new IllegalArgumentException(
+                    "В справочнике year для %d не заполнены даты технических спринтов "
+                    + "(firstTechSprintEndDate / lastTechSprintStartDate)".formatted(year));
+        }
+        return new FuncStructurePeriodDates(firstEnd.plusDays(1), lastStart.minusDays(1));
+    }
+
+    private Entity findYearEntity(Integer year) {
+        String yearAsName = String.valueOf(year);
+        Map<String, Entity> yearCatalog = catalogService.getCatalogByType(YEAR_TYPE);
+        if (yearCatalog == null) {
+            throw new IllegalArgumentException("Год не найден в справочнике: " + year);
+        }
+        return yearCatalog.values().stream()
+                .filter(Objects::nonNull)
+                .filter(entity -> yearAsName.equals(entity.getName()))
+                .findFirst()
+                .orElseThrow(() -> new IllegalArgumentException(
+                        "Год не найден в справочнике: " + year));
+    }
+
+    /**
+     * Парсит дату из STRING-кастомного поля. Возвращает {@code null} при отсутствии,
+     * пустой строке или невалидном формате (логируется warn).
+     */
+    private LocalDate parseStringDate(Entity entity, String fieldCode) {
+        Object value = entity.getCustomFieldsValueByCode(fieldCode);
+        if (value == null) {
+            return null;
+        }
+        String str = value.toString().trim();
+        if (str.isEmpty()) {
+            return null;
+        }
+        try {
+            return LocalDate.parse(str);
+        } catch (DateTimeParseException e) {
+            log.warn("Не удалось распарсить дату '{}'={} у сущности {}, ожидается ISO yyyy-MM-dd",
+                    fieldCode, str, entity.getNumber());
+            return null;
+        }
+    }
+
+    private LocalDate minOf(LocalDate a, LocalDate b) {
+        return a.isBefore(b) ? a : b;
+    }
+
+    private LocalDate maxOf(LocalDate a, LocalDate b) {
+        return a.isAfter(b) ? a : b;
     }
 
     private FuncStructCostGroupedDto getFuncStructCostGroupedDto(List<JpaFuncStructCost> hierarchyCost) {

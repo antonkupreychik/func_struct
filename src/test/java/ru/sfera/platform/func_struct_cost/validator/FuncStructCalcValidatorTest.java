@@ -118,7 +118,7 @@ class FuncStructCalcValidatorTest {
     @Test
     void shouldPass_whenSuperSprintFoundInCatalog() {
         mockValidEntity("ENTITY-1");
-        doReturn(new PageImpl<>(List.of(mockCatalogEntityWithName("1-й квартал 2025 года - 01.01.25 - 31.03.25"))))
+        lenient().doReturn(new PageImpl<>(List.of(mockCatalogEntityWithName("1-й квартал 2025 года - 01.01.25 - 31.03.25"))))
                 .when(catalogService).getCatalogByType(
                         eq("superSprint"),
                         eq("name = '1-й квартал 2025 года - 01.01.25 - 31.03.25'"),
@@ -157,7 +157,7 @@ class FuncStructCalcValidatorTest {
     @Test
     void shouldPass_whenYearFoundInCatalog() {
         mockValidEntity("ENTITY-1");
-        doReturn(Map.of(
+        lenient().doReturn(Map.of(
                 "CATALOG-1", mockCatalogEntityWithName("2024"),
                 "CATALOG-2", mockCatalogEntityWithName("2025"),
                 "CATALOG-3", mockCatalogEntityWithName("2026")
@@ -181,7 +181,7 @@ class FuncStructCalcValidatorTest {
 
     private Entity mockCatalogEntityWithName(String name) {
         var entity = mock(Entity.class);
-        doReturn(name).when(entity).getName();
+        lenient().doReturn(name).when(entity).getName();
         return entity;
     }
 }

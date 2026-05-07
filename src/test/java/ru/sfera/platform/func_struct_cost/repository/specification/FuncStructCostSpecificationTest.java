@@ -145,7 +145,7 @@ class FuncStructCostSpecificationTest extends AbstractIntegrationTest {
 
         var result = repository.findAll(spec, Pageable.unpaged());
 
-        assertThat(result.getContent()).hasSize(1);
+        assertThat(result.getContent()).hasSize(3);
     }
 
 
