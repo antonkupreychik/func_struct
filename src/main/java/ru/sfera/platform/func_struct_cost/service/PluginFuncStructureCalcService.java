@@ -12,6 +12,7 @@ import ru.sfera.platform.core.api.entity.service.PublicEntityService;
 import ru.sfera.platform.domain.User;
 import ru.sfera.platform.domain.entity.Entity;
 import ru.sfera.platform.func_struct_cost.config.PluginFinanceFuncStructProperties;
+import ru.sfera.platform.func_struct_cost.exception.ValidationException;
 import ru.sfera.platform.func_struct_cost.mapper.PluginFuncStructCostMapper;
 import ru.sfera.platform.func_struct_cost.model.dto.FuncStructCostGroupedDto;
 import ru.sfera.platform.func_struct_cost.model.dto.FuncStructurePeriodDates;
@@ -19,6 +20,7 @@ import ru.sfera.platform.func_struct_cost.model.entity.JpaFuncStructCost;
 import ru.sfera.platform.func_struct_cost.repository.FuncStructCostRepository;
 import ru.sfera.platform.func_struct_cost.service.comparator.PathComparator;
 import ru.sfera.platform.func_struct_cost.service.comparator.TeamPathComparator;
+import ru.sfera.platform.func_struct_cost.validator.FuncStructCalcDataValidator;
 import ru.sfera.platform.readonly.entity.ReadOnlyEntity;
 import ru.sfera.platform.readonly.entity.ReadOnlyRelation;
 import ru.sfera.platform.repositories.entity.EntityRepository;
@@ -96,6 +98,7 @@ public class PluginFuncStructureCalcService {
     private final RateHistoryRepository rateHistoryRepository;
     private final CatalogService catalogService;
     private final DomainContextAware domainContextAware;
+    private final FuncStructCalcDataValidator dataValidator;
     private final PathComparator pathComparator = new TeamPathComparator();
 
     protected boolean isEntityTypeCorrect(String entityTypeCode) {
@@ -146,6 +149,18 @@ public class PluginFuncStructureCalcService {
         try (var ignored = domainContextAware.onDefault()) {
             ReadOnlyEntity entity = entityService.getEntityOptional(cost.getEntityId()).orElseThrow();
             topLevelEntityNumber.set(entity.getNumber());
+
+            // Pre-валидация ТЗ 3.3: проверка наличия plannedRate у внешних ПФС
+            // и resourceRate у внешних назначений. При обнаружении проблем
+            // помечаем расчёт ERROR и не запускаем основной расчёт.
+            var failure = dataValidator.validate(entity, cost.getStartDate(), cost.getEndDate());
+            if (failure.isPresent()) {
+                cost.setErrorMessage(failure.get().errorMessage());
+                this.processException(
+                        new ValidationException("Pre-валидация не пройдена", failure.get().errorMessage()),
+                        cost);
+                return;
+            }
 
             BigDecimal sum = calcEntityAndChildren(
                     entity,
