@@ -34,11 +34,14 @@ public interface PluginFuncStructCostMapper {
         dto.setStatus(sample.getStatus().name());
         dto.setErrorMessage(sample.getErrorMessage());
         dto.setCalculationId(sample.getCalculationId());
+        dto.setIncludeTechSprint(sample.getIncludeTechSprint());
+
+        dto.setPeriod(resolvePeriod(sample));
+        dto.setPeriodNumber(resolvePeriodNumber(sample));
 
         dto.setCostsByEntity(costs
                 .stream()
-                .map(fsc -> toFuncStructCostDto(fsc,
-                        entityMap))
+                .map(fsc -> toFuncStructCostDto(fsc, entityMap))
                 .toList());
 
         return dto;
@@ -54,29 +57,38 @@ public interface PluginFuncStructCostMapper {
             dto.setNumber(entity.getNumber());
             dto.setName(entity.getName());
         }
-        ReadOnlyEntity parent = entityMap.get(cost.getEntityId());
+
+        ReadOnlyEntity parent = entityMap.get(cost.getParentId());
         if (parent != null) {
             dto.setParent(parent.getNumber());
         }
-        if (cost.getCost() != null) {
-            dto.setCost(cost.getCost().doubleValue());
-        }
-        if (cost.getRate() != null) {
-            dto.setRate(cost.getRate().doubleValue());
-        }
-        if (cost.getShare() != null) {
-            dto.setShare(cost.getShare().doubleValue());
-        }
-        if (cost.getWorkDays() != null) {
-            dto.setWorkDays(cost.getWorkDays());
-        }
-        if (cost.getWorkHours() != null) {
-            dto.setWorkHours(cost.getWorkHours());
-        }
-        if (cost.getUtilizationRate() != null) {
-            dto.setUtilizationRate(cost.getUtilizationRate().doubleValue());
-        }
+
+        dto.setCost(cost.getCost());
+        dto.setRate(cost.getRate());
+        dto.setShare(cost.getShare());
+        dto.setWorkDays(cost.getWorkDays());
+        dto.setWorkHours(cost.getWorkHours());
+        dto.setUtilizationRate(cost.getUtilizationRate());
+
+        dto.setProvidedPositionCount(cost.getProvidedPositionCount());
+        dto.setExternalProvidedPositionCount(cost.getExternalProvidedPositionCount());
+        dto.setExternalProvidedPositionNoFixPriceCount(cost.getExternalProvidedPositionNoFixPriceCount());
+        dto.setTotalPositionCount(cost.getTotalPositionCount());
+
         return dto;
     }
-}
 
+    private String resolvePeriod(JpaFuncStructCost sample) {
+        if (sample.getSuperSprint() != null) {
+            return sample.getSuperSprint();
+        }
+        if (sample.getStartDate() != null) {
+            return String.valueOf(sample.getStartDate().getYear());
+        }
+        return null;
+    }
+
+    private String resolvePeriodNumber(JpaFuncStructCost sample) {
+        return resolvePeriod(sample);
+    }
+}

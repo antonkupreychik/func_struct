@@ -24,6 +24,10 @@ public class FuncStructCalcValidator {
         validatePeriod(year, superSprintNumber);
     }
 
+    public void validateEntityNumber(String entityNumber) {
+        validateEntity(entityNumber);
+    }
+
     private void validateEntity(String entityNumber) {
         if (entityNumber == null || entityNumber.isBlank()) {
             throw new ValidationException(

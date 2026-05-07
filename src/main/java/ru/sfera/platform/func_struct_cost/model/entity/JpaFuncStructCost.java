@@ -87,7 +87,6 @@ public class JpaFuncStructCost implements Serializable {
     @JoinColumn(name = "created_by_id", nullable = false)
     private Long createdById;
 
-    @CreationTimestamp
     @Column(name = "create_date", nullable = false)
     private LocalDateTime createDate;
 
@@ -101,4 +100,21 @@ public class JpaFuncStructCost implements Serializable {
     @Column(name = "calculation_id", nullable = false, columnDefinition = "uuid")
     private UUID calculationId;
 
+    @Column(name = "year")
+    private Integer year;
+
+    @Column(name = "include_tech_sprint")
+    private Boolean includeTechSprint;
+
+    @Column(name = "provided_position_count", precision = 19, scale = 2)
+    private BigDecimal providedPositionCount;
+
+    @Column(name = "external_provided_position_count", precision = 19, scale = 2)
+    private BigDecimal externalProvidedPositionCount;
+
+    @Column(name = "external_provided_position_no_fix_price_count", precision = 19, scale = 2)
+    private BigDecimal externalProvidedPositionNoFixPriceCount;
+
+    @Column(name = "total_position_count", precision = 19, scale = 2)
+    private BigDecimal totalPositionCount;
 }

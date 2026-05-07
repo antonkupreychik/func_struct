@@ -2,6 +2,7 @@ package ru.sfera.platform.func_struct_cost.model.dto;
 
 import lombok.Data;
 
+import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.List;
@@ -19,6 +20,9 @@ public class FuncStructCostGroupedDto {
     private String status;
     private UUID calculationId;
     private String errorMessage;
+    private String period;
+    private String periodNumber;
+    private Boolean includeTechSprint;
 
     private List<FuncStructCostDto> costsByEntity;
 
@@ -27,14 +31,15 @@ public class FuncStructCostGroupedDto {
         String number;
         String parent;
         String name;
-
-        Double cost = 0.0;
-        Double rate;
-        Double share;
-
-        int workDays;
-        int workHours;
-
-        Double utilizationRate;
+        BigDecimal cost = BigDecimal.ZERO;
+        BigDecimal rate;
+        BigDecimal share;
+        Integer workDays;
+        Integer workHours;
+        BigDecimal utilizationRate;
+        BigDecimal providedPositionCount;
+        BigDecimal externalProvidedPositionCount;
+        BigDecimal externalProvidedPositionNoFixPriceCount;
+        BigDecimal totalPositionCount;
     }
 }

@@ -8,6 +8,10 @@ import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.responses.ApiResponses;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.RequiredArgsConstructor;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -18,9 +22,12 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import ru.sfera.platform.func_struct_cost.model.dto.FuncStructCostGroupedDto;
 import ru.sfera.platform.func_struct_cost.model.entity.JpaFuncStructCost;
+import ru.sfera.platform.func_struct_cost.model.enums.PeriodType;
+import ru.sfera.platform.func_struct_cost.service.PluginFuncStructureCalcHierarchyCostService;
 import ru.sfera.platform.func_struct_cost.service.PluginFuncStructureCalcService;
 import ru.sfera.platform.func_struct_cost.validator.FuncStructCalcValidator;
 
+import java.time.LocalDate;
 import java.util.List;
 import java.util.UUID;
 
@@ -31,6 +38,7 @@ import java.util.UUID;
 public class FuncStructureCalcPluginController {
 
     private final PluginFuncStructureCalcService funcStructureCalcService;
+    private final PluginFuncStructureCalcHierarchyCostService funcStructureCalcHierarchyCostService;
     private final FuncStructCalcValidator validator;
 
     @Operation(
@@ -62,13 +70,10 @@ public class FuncStructureCalcPluginController {
     public ResponseEntity<JpaFuncStructCost> getCalculations(
             @Parameter(description = "Номер сущности (стрим, кластер или команда)", required = true, example = "STREAM-1")
             @RequestParam("entityNumber") String entityNumber,
-
             @Parameter(description = "Год расчёта. Передаётся либо год, либо суперспринт", example = "2025")
             @RequestParam(name = "year", required = false) Integer year,
-
             @Parameter(description = "Название суперспринта. Передаётся либо год, либо суперспринт", example = "1-й квартал 2025 года - 01.01.25 - 31.03.25")
             @RequestParam(name = "superSprintNumber", required = false) String superSprintNumber,
-
             @Parameter(description = "Включать ли технический спринт в расчёт", example = "false")
             @RequestParam(name = "includeTechSprint", required = false) boolean includeTechSprint
     ) {
@@ -82,8 +87,8 @@ public class FuncStructureCalcPluginController {
             summary = "Получить иерархию расчётов по периоду",
             description = """
                     Возвращает список сгруппированных расчётов стоимости для указанной сущности.
-                    Необходимо передать либо `year`, либо `superSprintNumber`.
-                    Параметры `start` и `end` не должны присутствовать в запросе.
+                    Фильтрация по периоду определяется параметром periodType.
+                    Если periodType не передан — фильтрация по периоду не применяется.
                     """
     )
     @ApiResponses({
@@ -94,7 +99,7 @@ public class FuncStructureCalcPluginController {
             ),
             @ApiResponse(
                     responseCode = "400",
-                    description = "Ошибка валидации: не передан entityNumber, не найдена сущность, не указан период или период не найден в справочнике",
+                    description = "Ошибка валидации: не передан entityNumber или сущность не найдена",
                     content = @Content(schema = @Schema(example = """
                             {
                               "header": "Нет объекта для расчета",
@@ -103,21 +108,48 @@ public class FuncStructureCalcPluginController {
                             """))
             )
     })
-    @GetMapping(value = "/hierarchy", params = {"!start", "!end"})
-    public ResponseEntity<List<FuncStructCostGroupedDto>> getHierarchy(
-            @Parameter(description = "Номер сущности (стрим, кластер или команда)", required = true, example = "STREAM-1")
+    @GetMapping("/hierarchy")
+    public ResponseEntity<Page<FuncStructCostGroupedDto>> getHierarchy(
+            @Parameter(description = "Номер сущности (стрим, кластер или команда)", required = true, example = "STR-123")
             @RequestParam(name = "entityNumber") String entityNumber,
-
-            @Parameter(description = "Год расчёта. Передаётся либо год, либо суперспринт", example = "2025")
-            @RequestParam(name = "year", required = false) Integer year,
-
-            @Parameter(description = "Название суперспринта. Передаётся либо год, либо суперспринт", example = "1-й квартал 2025 года - 01.01.25 - 31.03.25")
-            @RequestParam(name = "superSprintNumber", required = false) String superSprintNumber
+            @Parameter(description = "Дата начала фильтрации по createDate", example = "01-01-2026")
+            @RequestParam(name = "start", required = false) LocalDate start,
+            @Parameter(description = "Дата окончания фильтрации по createDate", example = "30-04-2026")
+            @RequestParam(name = "end", required = false) LocalDate end,
+            @Parameter(description = """
+                    Тип периода для фильтрации. Возможные значения: YEAR, SUPER_SPRINT.
+                    Если переданы оба — фильтруем по year ИЛИ superSprintNumber.
+                    Если только YEAR — игнорируем superSprintNumber.
+                    Если только SUPER_SPRINT — игнорируем year.
+                    Если не передан — фильтрация по периоду не применяется.
+                    """, example = "YEAR,SUPER_SPRINT")
+            @RequestParam(name = "periodType", required = false) List<PeriodType> periodType,
+            @Parameter(description = "Список годов для фильтрации. Применяется согласно periodType", example = "2026")
+            @RequestParam(name = "year", required = false) List<Integer> year,
+            @Parameter(description = "Список суперспринтов для фильтрации. Применяется согласно periodType", example = "CATALOG-123")
+            @RequestParam(name = "superSprintNumber", required = false) List<String> superSprintNumber,
+            @Parameter(description = """
+                    Фильтр по признаку включения технического спринта.
+                    true — только записи с includeTechSprint = true (для 1СС, 4СС и годовых).
+                    false — только записи с includeTechSprint = false или не задан (для 1СС, 4СС и годовых).
+                    Не передан — возвращаем все записи.
+                    """, example = "true")
+            @RequestParam(name = "includeTechSprint", required = false) Boolean includeTechSprint,
+            @Parameter(description = "Номер страницы (начиная с 0)", example = "0")
+            @RequestParam(name = "page", defaultValue = "0") int page,
+            @Parameter(description = "Размер страницы (начиная с 1)", example = "10")
+            @RequestParam(name = "size", defaultValue = "10") int size,
+            @Parameter(description = "Сортировка в формате field,asc|desc", example = "startDate,asc")
+            @RequestParam(name = "sort", required = false) String sort
     ) {
-        validator.validateCalculationRequest(entityNumber, year, superSprintNumber);
-        var cost = funcStructureCalcService.getHierarchyCostDto(entityNumber, year, superSprintNumber);
-        return ResponseEntity.ok(cost);
+        validator.validateEntityNumber(entityNumber);
+        Pageable pageable = buildPageable(page, size, sort);
+        var result = funcStructureCalcHierarchyCostService.getHierarchyCostDto(
+                entityNumber, start, end, periodType, year, superSprintNumber, includeTechSprint, pageable
+        );
+        return ResponseEntity.ok(result);
     }
+
 
     @Operation(
             summary = "Получить иерархию расчёта по ID",
@@ -162,5 +194,17 @@ public class FuncStructureCalcPluginController {
     ) {
         var cost = funcStructureCalcService.removeHierarchy(calculationId);
         return ResponseEntity.ok(cost);
+    }
+
+    private Pageable buildPageable(int page, int size, String sort) {
+        if (sort != null && !sort.isBlank()) {
+            String[] parts = sort.split(",");
+            String field = parts[0].trim();
+            Sort.Direction direction = parts.length > 1 && parts[1].trim().equalsIgnoreCase("desc")
+                    ? Sort.Direction.DESC
+                    : Sort.Direction.ASC;
+            return PageRequest.of(page, size, Sort.by(direction, field));
+        }
+        return PageRequest.of(page, size);
     }
 }

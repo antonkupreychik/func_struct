@@ -1,0 +1,3 @@
+logging:
+  level:
+    ru.sfera.platform.func_struct_cost: DEBUG
