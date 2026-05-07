@@ -9,6 +9,7 @@ import org.mockito.MockedStatic;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import ru.sfera.platform.core.api.entity.service.PublicEntityService;
+import ru.sfera.platform.func_struct_cost.service.calc.EngagementFormatRegistry;
 import ru.sfera.platform.readonly.entity.ReadOnlyEntity;
 import ru.sfera.platform.readonly.entity.ReadOnlyEntityType;
 import ru.sfera.platform.readonly.entity.ReadOnlyRelation;
@@ -52,6 +53,9 @@ class FuncStructCalcDataValidatorTest {
 
     @Mock
     private RelationPropertiesConverter relationPropertiesConverter;
+
+    @Mock
+    private EngagementFormatRegistry engagementFormats;
 
     @InjectMocks
     private FuncStructCalcDataValidator validator;
@@ -283,6 +287,8 @@ class FuncStructCalcDataValidatorTest {
         attachAssignments(psn, extRel);
         attachChildPsns(stream, psn);
         emptyChildren(stream);
+        // Реестр форматов вовлечения распознаёт "Вк" как special
+        when(engagementFormats.isSpecial("Вк")).thenReturn(true);
 
         var result = validator.validate(stream, PERIOD_START, PERIOD_END);
 

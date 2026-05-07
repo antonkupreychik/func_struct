@@ -2,7 +2,6 @@ package ru.sfera.platform.func_struct_cost.service;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.data.domain.Pageable;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -18,6 +17,8 @@ import ru.sfera.platform.func_struct_cost.model.dto.FuncStructCostGroupedDto;
 import ru.sfera.platform.func_struct_cost.model.dto.FuncStructurePeriodDates;
 import ru.sfera.platform.func_struct_cost.model.entity.JpaFuncStructCost;
 import ru.sfera.platform.func_struct_cost.repository.FuncStructCostRepository;
+import ru.sfera.platform.func_struct_cost.service.calc.CalculationContext;
+import ru.sfera.platform.func_struct_cost.service.calc.EngagementFormatRegistry;
 import ru.sfera.platform.func_struct_cost.service.comparator.PathComparator;
 import ru.sfera.platform.func_struct_cost.service.comparator.TeamPathComparator;
 import ru.sfera.platform.func_struct_cost.validator.FuncStructCalcDataValidator;
@@ -40,7 +41,6 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -70,11 +70,9 @@ public class PluginFuncStructureCalcService {
     private static final int STATIC_DAYS = 1;
     private static final int WORK_HOURS = 8;
 
-    private static final Set<String> DEFAULT_ENGAGEMENT_FORMATS = Set.of("А", "Б", "А (исключение)", "Б (исключение)", "не применимо");
-    private static final Set<String> SPECIAL_ENGAGEMENT_FORMATS = Set.of("В", "Вк", "Г");
-    public static final String ENGAGEMENT_FORMAT = "engagementFormat";
-
-
+    // Коды кастомных полей для расчёта периода с учётом технических спринтов.
+    // На сущности superSprint поля имеют тип STRING (хранятся как ISO yyyy-MM-dd),
+    // на сущности year — тип DATE.
     private static final String YEAR_TYPE = "year";
     private static final String TECH_SPRINT_START_DATE = "techSprintStartDate";
     private static final String TECH_SPRINT_END_DATE = "techSprintEndDate";
@@ -82,10 +80,6 @@ public class PluginFuncStructureCalcService {
     private static final String FIRST_TECH_SPRINT_END_DATE = "firstTechSprintEndDate";
     private static final String LAST_TECH_SPRINT_START_DATE = "lastTechSprintStartDate";
     private static final String LAST_TECH_SPRINT_END_DATE = "lastTechSprintEndDate";
-
-    private final ThreadLocal<String> topLevelEntityNumber = new ThreadLocal<>();
-    private final Set<String> defaultEngagementFormats = new HashSet<>();
-    private final Set<String> specialEngagementFormats = new HashSet<>();
 
     private final EntityRepository entityRepository;
     private final FuncStructCostRepository funcStructCostRepository;
@@ -99,6 +93,7 @@ public class PluginFuncStructureCalcService {
     private final CatalogService catalogService;
     private final DomainContextAware domainContextAware;
     private final FuncStructCalcDataValidator dataValidator;
+    private final EngagementFormatRegistry engagementFormats;
     private final PathComparator pathComparator = new TeamPathComparator();
 
     protected boolean isEntityTypeCorrect(String entityTypeCode) {
@@ -143,17 +138,15 @@ public class PluginFuncStructureCalcService {
     @Async("delegatingSecurityAsyncTaskExecutor")
     public void calculate(long funcStructCostId) {
         JpaFuncStructCost cost = funcStructCostRepository.findById(funcStructCostId).orElseThrow();
-        addEngagementFormatsIfEmpty(defaultEngagementFormats, DEFAULT_ENGAGEMENT_FORMATS);
-        addEngagementFormatsIfEmpty(specialEngagementFormats, SPECIAL_ENGAGEMENT_FORMATS);
+        engagementFormats.initIfNeeded();
         List<JpaFuncStructCost> costToSave = new ArrayList<>();
         try (var ignored = domainContextAware.onDefault()) {
-            ReadOnlyEntity entity = entityService.getEntityOptional(cost.getEntityId()).orElseThrow();
-            topLevelEntityNumber.set(entity.getNumber());
+            ReadOnlyEntity rootEntity = entityService.getEntityOptional(cost.getEntityId()).orElseThrow();
 
             // Pre-валидация ТЗ 3.3: проверка наличия plannedRate у внешних ПФС
             // и resourceRate у внешних назначений. При обнаружении проблем
             // помечаем расчёт ERROR и не запускаем основной расчёт.
-            var failure = dataValidator.validate(entity, cost.getStartDate(), cost.getEndDate());
+            var failure = dataValidator.validate(rootEntity, cost.getStartDate(), cost.getEndDate());
             if (failure.isPresent()) {
                 cost.setErrorMessage(failure.get().errorMessage());
                 this.processException(
@@ -162,17 +155,21 @@ public class PluginFuncStructureCalcService {
                 return;
             }
 
-            BigDecimal sum = calcEntityAndChildren(
-                    entity,
-                    null,
+            // Контекст одного запуска расчёта — заменяет 7 отдельных параметров рекурсии.
+            CalculationContext ctx = new CalculationContext(
                     cost.getStartDate(),
                     cost.getEndDate(),
                     cost.getSuperSprint(),
                     cost.getYear(),
                     cost.getIncludeTechSprint(),
-                    cost.getPath(),
                     cost.getCalculationId(),
-                    costToSave);
+                    costToSave
+            );
+
+            // Расчёт по поддереву root-сущности. Сама строка root уже сохранена
+            // blankCost'ом, ниже её обновляем с финальной суммой и статусом.
+            BigDecimal sum = aggregateRootEntity(rootEntity, cost.getPath(), ctx);
+
             cost.setCost(sum);
             cost.setStatus(DONE);
             costToSave.addFirst(cost);
@@ -182,10 +179,7 @@ public class PluginFuncStructureCalcService {
             this.processException(e, cost);
         } catch (Exception e) {
             this.processException(e, cost);
-        } finally {
-            topLevelEntityNumber.remove();
         }
-
     }
 
     private void processException(Exception e, JpaFuncStructCost cost) {
@@ -216,132 +210,170 @@ public class PluginFuncStructureCalcService {
         funcStructCostRepository.saveAll(related);
     }
 
-    private BigDecimal calcEntityAndChildren(
-            ReadOnlyEntity entity,
-            ReadOnlyEntity parent,
-            LocalDate periodStartDate,
-            LocalDate periodEndDate,
-            String superSprint,
-            Integer year,
-            Boolean includeTechSprint,
-            String path,
-            UUID calculationId,
-            List<JpaFuncStructCost> costToSave
-    ) {
-        BigDecimal entitySum = BigDecimal.ZERO;
-        for (ReadOnlyRelation funcPositionRelation : entity.getDirectRelations()) {
-            if (!this.isRoleCorrect(funcPositionRelation.getRelationType().getCode())) {
-                continue;
-            }
-            ReadOnlyEntity relatedEntity = funcPositionRelation.getRelatedEntity();
-            if (isFuncPositionInCorrectStatus(relatedEntity)) {
-                ReadOnlyRelation assignmentRelation = relatedEntity.getDirectRelations().stream()
-                        .filter(relation -> RESOURCES_ASSIGNMENT_RELATION_TYPES.contains(relation.getRelationType().getCode()))
-                        .findFirst()
-                        .orElse(null);
-                if (assignmentRelation != null && !relationPropertiesConverter.getRelationProperty(assignmentRelation.getProperties(), ENGAGEMENT_FORMAT).isEmpty()) {
-                    var engagementFormat = relationPropertiesConverter.getRelationProperty(assignmentRelation.getProperties(), ENGAGEMENT_FORMAT);
-                    var isValidEngagementFormats = !engagementFormat.isEmpty() &&
-                                                   (defaultEngagementFormats.contains(engagementFormat) || specialEngagementFormats.contains(engagementFormat));
-                    if (isValidEngagementFormats) {
-                        entitySum = entitySum.add(
-                                funcPositionPrice(
-                                        relatedEntity,
-                                        entity,
-                                        periodStartDate,
-                                        periodEndDate,
-                                        superSprint,
-                                        year,
-                                        includeTechSprint,
-                                        path,
-                                        calculationId,
-                                        costToSave,
-                                        engagementFormat
-                                )
-                        );
-                    }
-                } else {
-                    entitySum = entitySum.add(
-                            funcPositionPrice(
-                                    relatedEntity,
-                                    entity,
-                                    periodStartDate,
-                                    periodEndDate,
-                                    superSprint,
-                                    year,
-                                    includeTechSprint,
-                                    path,
-                                    calculationId,
-                                    costToSave,
-                                    "")
-                    );
-                }
-            }
-        }
-        entitySum = entitySum.add(entityService.findByParent(entity).stream()
+    /**
+     * Расчёт стоимости root-сущности (стрим/кластер/команда, для которой был
+     * запущен расчёт). Считает сумму стоимости прямых ПФС и подчинённых entity.
+     *
+     * <p>Сама строка root в БД уже создана {@code blankCost()}; здесь её строку
+     * не сохраняем, она будет обновлена в {@code calculate()} с финальной
+     * суммой и статусом DONE.
+     *
+     * @return сумма стоимости root-сущности (для записи в {@code cost.cost})
+     */
+    private BigDecimal aggregateRootEntity(ReadOnlyEntity rootEntity, String path, CalculationContext ctx) {
+        BigDecimal directPsnsCost = calculateDirectPsnsCost(rootEntity, path, ctx);
+        BigDecimal childrenCost = aggregateChildEntities(rootEntity, path, ctx);
+        // 4.2: для root уровня (стрим/кластер/команда) к directPsnsCost
+        // нужно будет применить utilization_rate. Сейчас (4.1) — поведение
+        // совместимо со старым кодом: utilization уже учтён внутри ПФС.
+        return directPsnsCost.add(childrenCost);
+    }
+
+    /**
+     * Рекурсивно считает стоимость не-root entity. Сохраняет строку для
+     * этой entity в {@code ctx.costToSave()}.
+     *
+     * @return сумма стоимости entity (для агрегации родителем)
+     */
+    private BigDecimal aggregateEntityRecursive(ReadOnlyEntity entity, ReadOnlyEntity parent,
+                                                String path, CalculationContext ctx) {
+        BigDecimal directPsnsCost = calculateDirectPsnsCost(entity, path, ctx);
+        BigDecimal childrenCost = aggregateChildEntities(entity, path, ctx);
+        // 4.2 модифицирует эту строку: умножение directPsnsCost на utilization_rate
+        BigDecimal totalCost = directPsnsCost.add(childrenCost);
+
+        ctx.costToSave().add(JpaFuncStructCost.builder()
+                .entityId(entity.getId())
+                .parentId(parent.getId())
+                .cost(totalCost)
+                .createDate(LocalDateTime.now())
+                .createdById(userService.getUser(AuthenticationExtractor.getPrincipal()).getId())
+                .startDate(ctx.periodStartDate())
+                .endDate(ctx.periodEndDate())
+                .superSprint(ctx.superSprint())
+                .year(ctx.year())
+                .includeTechSprint(ctx.includeTechSprint())
+                .status(DONE)
+                .path(path)
+                .calculationId(ctx.calculationId())
+                .build()
+        );
+        return totalCost;
+    }
+
+    /**
+     * Рекурсивно обходит дочерние entity (через {@code findByParent}).
+     *
+     * @return сумма стоимости дочерних entity
+     */
+    private BigDecimal aggregateChildEntities(ReadOnlyEntity entity, String path, CalculationContext ctx) {
+        return entityService.findByParent(entity).stream()
                 .map(child -> {
                     String newPath = "%s.%s".formatted(path, child.getNumber());
-                    return calcEntityAndChildren(child,
-                            entity,
-                            periodStartDate,
-                            periodEndDate,
-                            superSprint,
-                            year,
-                            includeTechSprint,
-                            newPath,
-                            calculationId,
-                            costToSave);
+                    return aggregateEntityRecursive(child, entity, newPath, ctx);
                 })
-                .reduce(BigDecimal.ZERO, BigDecimal::add));
-        if (!entity.getNumber().equals(topLevelEntityNumber.get())) {
-            costToSave.add(JpaFuncStructCost.builder()
-                    .entityId(entity.getId())
-                    .parentId(parent.getId())
-                    .cost(entitySum)
-                    .createDate(LocalDateTime.now())
-                    .createdById(userService.getUser(AuthenticationExtractor.getPrincipal()).getId())
-                    .startDate(periodStartDate)
-                    .endDate(periodEndDate)
-                    .superSprint(superSprint)
-                    .year(year)
-                    .includeTechSprint(includeTechSprint)
-                    .status(DONE)
-                    .path(path)
-                    .calculationId(calculationId)
-                    .build()
-            );
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+    }
+
+    /**
+     * Считает суммарную стоимость ПФС, привязанных напрямую к {@code entity}
+     * через teamRole/teamLeaderRole-связи. Внутри для каждой ПФС вызывает
+     * {@code funcPositionPrice}, который сохраняет строку в {@code ctx.costToSave()}.
+     *
+     * @return сумма стоимости прямых ПФС
+     */
+    private BigDecimal calculateDirectPsnsCost(ReadOnlyEntity entity, String path, CalculationContext ctx) {
+        BigDecimal sum = BigDecimal.ZERO;
+        for (ReadOnlyRelation rel : entity.getDirectRelations()) {
+            if (!isRoleCorrect(rel.getRelationType().getCode())) {
+                continue;
+            }
+            ReadOnlyEntity psn = rel.getRelatedEntity();
+            if (!isFuncPositionInCorrectStatus(psn)) {
+                continue;
+            }
+            sum = sum.add(calculateSinglePsnCost(psn, entity, path, ctx));
         }
-        return entitySum;
+        return sum;
+    }
+
+    /**
+     * Резолвит формат вовлечения у ПФС и считает её стоимость через
+     * {@code funcPositionPrice}.
+     *
+     * <p>Логика выбора формата (сохраняет поведение старого кода):
+     * <ul>
+     *     <li>Если первое назначение отсутствует ИЛИ engagementFormat пустой —
+     *         считаем через {@code funcPositionPrice} с пустым форматом.</li>
+     *     <li>Если формат непустой и валидный
+     *         (default OR special) — считаем с этим форматом.</li>
+     *     <li>Если формат непустой, но не входит ни в default, ни в special —
+     *         ПФС полностью пропускается (стоимость 0).</li>
+     * </ul>
+     *
+     * @return стоимость одной ПФС (или 0 если формат вовлечения отбракован)
+     */
+    private BigDecimal calculateSinglePsnCost(ReadOnlyEntity psn, ReadOnlyEntity parent,
+                                              String path, CalculationContext ctx) {
+        String engagementFormat = resolveFirstAssignmentEngagementFormat(psn);
+
+        if (engagementFormat.isEmpty()) {
+            return funcPositionPrice(psn, parent, "", path, ctx);
+        }
+
+        boolean isFormatRecognised = engagementFormats.isRecognised(engagementFormat);
+        if (!isFormatRecognised) {
+            return BigDecimal.ZERO;
+        }
+        return funcPositionPrice(psn, parent, engagementFormat, path, ctx);
+    }
+
+    /**
+     * @return engagementFormat первого назначения у ПФС, либо пустую строку
+     * если назначения нет или поле не заполнено
+     */
+    private String resolveFirstAssignmentEngagementFormat(ReadOnlyEntity psn) {
+        return psn.getDirectRelations().stream()
+                .filter(rel -> RESOURCES_ASSIGNMENT_RELATION_TYPES.contains(rel.getRelationType().getCode()))
+                .findFirst()
+                .map(rel -> relationPropertiesConverter.getRelationProperty(
+                        rel.getProperties(), EngagementFormatRegistry.ENGAGEMENT_FORMAT_TYPE))
+                .orElse("");
     }
 
     private boolean isFuncPositionInCorrectStatus(ReadOnlyEntity entity) {
         boolean isPlanned = entity.getCustomFieldsValueByCode("isPlanned") != null &&
-                            (boolean) entity.getCustomFieldsValueByCode("isPlanned");
+                (boolean) entity.getCustomFieldsValueByCode("isPlanned");
         var statusCode = CustomFieldsUtil.getStatusCode(entity);
         return "funcPosition".equals(entity.getType().getCode())
-               && !financeFuncStructProperties.getNotCollectedFuncPositionStatuses().contains(statusCode)
-               && (!statusCode.equals("draft") || isPlanned);
+                && !financeFuncStructProperties.getNotCollectedFuncPositionStatuses().contains(statusCode)
+                && (!statusCode.equals("draft") || isPlanned);
     }
 
     private static boolean isFuncPositionInFixPrice(ReadOnlyEntity entity) {
         var isFixPrice = entity.getSingleCustomFieldsValueByCode("fixPrice") != null &&
-                         (boolean) entity.getCustomFieldsValueByCode("fixPrice");
+                (boolean) entity.getCustomFieldsValueByCode("fixPrice");
         return "funcPosition".equals(entity.getType().getCode()) && isFixPrice;
     }
 
     private BigDecimal funcPositionPrice(
             ReadOnlyEntity funcPosition,
             ReadOnlyEntity parent,
-            LocalDate periodStartDate,
-            LocalDate periodEndDate,
-            String superSprint,
-            Integer year,
-            Boolean includeTechSprint,
+            String engagementFormat,
             String path,
-            UUID calculationId,
-            List<JpaFuncStructCost> costToSave,
-            String engagementFormat
+            CalculationContext ctx
     ) {
+        // Распаковываем контекст в локальные переменные — формула расчёта
+        // ниже исторически написана на отдельных параметрах. В Фазе 4.3
+        // формула будет переписана и эти промежуточные переменные исчезнут.
+        LocalDate periodStartDate = ctx.periodStartDate();
+        LocalDate periodEndDate = ctx.periodEndDate();
+        String superSprint = ctx.superSprint();
+        Integer year = ctx.year();
+        Boolean includeTechSprint = ctx.includeTechSprint();
+        UUID calculationId = ctx.calculationId();
+        List<JpaFuncStructCost> costToSave = ctx.costToSave();
+
         log.debug("Расчёт стоимости позиции {}", funcPosition.getNumber());
         log.debug("Период расчёта из запроса: {} - {}", periodStartDate, periodEndDate);
         LocalDate startDate = periodStartDate;
@@ -445,7 +477,7 @@ public class PluginFuncStructureCalcService {
         }
 
         var isFuncPositionInFixPrice = isFuncPositionInFixPrice(funcPosition);
-        BigDecimal positionCost = specialEngagementFormats.contains(engagementFormat) || isFuncPositionInFixPrice
+        BigDecimal positionCost = engagementFormats.isSpecial(engagementFormat) || isFuncPositionInFixPrice
                 ? BigDecimal.ZERO
                 : rate.multiply(share)
                 .multiply(new BigDecimal(workDays))
@@ -536,20 +568,6 @@ public class PluginFuncStructureCalcService {
                 );
     }
 
-    private void addEngagementFormatsIfEmpty(Set<String> expectedSet, Set<String> formatsName) {
-        if (expectedSet.isEmpty()) {
-            String nameInQuery = formatsName.stream().map("'%s'"::formatted)
-                    .collect(Collectors.joining(", ", "(", ")"));
-            expectedSet.addAll(
-                    catalogService.getCatalogByType(ENGAGEMENT_FORMAT, "name in %s and archivalSign = false".formatted(nameInQuery), Pageable.unpaged())
-                            .stream()
-                            .map(Entity::getNumber)
-                            .filter(Objects::nonNull)
-                            .toList()
-            );
-        }
-    }
-
     @Transactional
     public List<List<JpaFuncStructCost>> getHierarchyCost(String entityNumber, Integer year, String superSprintNumber) {
         ReadOnlyEntity entity = entityRepository.findByNumber(entityNumber).orElseThrow();
@@ -572,7 +590,6 @@ public class PluginFuncStructureCalcService {
         }
         return this.getHierarchyCostInternal(entityNumber, cost);
     }
-
 
 
     public List<JpaFuncStructCost> getHierarchyCost(String entityNumber, UUID calculationId) {
@@ -616,7 +633,6 @@ public class PluginFuncStructureCalcService {
     }
 
 
-
     @Transactional(readOnly = true)
     public List<FuncStructCostGroupedDto> getHierarchyCostDto(String entityNumber, Integer year, String superSprintNumber) {
         var hierarchyCost = getHierarchyCost(entityNumber, year, superSprintNumber);
@@ -636,7 +652,7 @@ public class PluginFuncStructureCalcService {
     }
 
 
-    private List<FuncStructCostGroupedDto> getHierarchyCostInternal( List<List<JpaFuncStructCost>> hierarchyCost) {
+    private List<FuncStructCostGroupedDto> getHierarchyCostInternal(List<List<JpaFuncStructCost>> hierarchyCost) {
         Set<Long> entityIds = hierarchyCost.stream().flatMap(Collection::stream)
                 .flatMap(fsc -> Stream.of(fsc.getEntityId(), fsc.getParentId()))
                 .filter(Objects::nonNull)
@@ -749,7 +765,7 @@ public class PluginFuncStructureCalcService {
         if (firstEnd == null || lastStart == null) {
             throw new IllegalArgumentException(
                     "В справочнике year для %d не заполнены даты технических спринтов "
-                    + "(firstTechSprintEndDate / lastTechSprintStartDate)".formatted(year));
+                            + "(firstTechSprintEndDate / lastTechSprintStartDate)".formatted(year));
         }
         return new FuncStructurePeriodDates(firstEnd.plusDays(1), lastStart.minusDays(1));
     }

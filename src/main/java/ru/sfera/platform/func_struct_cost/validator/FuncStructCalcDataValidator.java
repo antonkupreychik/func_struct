@@ -5,6 +5,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 import ru.sfera.platform.core.api.entity.service.PublicEntityService;
 import ru.sfera.platform.func_struct_cost.model.enums.EntityStatus;
+import ru.sfera.platform.func_struct_cost.service.calc.EngagementFormatRegistry;
 import ru.sfera.platform.readonly.entity.ReadOnlyEntity;
 import ru.sfera.platform.readonly.entity.ReadOnlyRelation;
 import ru.sfera.platform.team.api.common.utils.CustomFieldsUtil;
@@ -59,15 +60,12 @@ public class FuncStructCalcDataValidator {
     private static final List<String> ASSIGNMENT_RELATION_TYPES = List.of("internal", "external");
     private static final String EXTERNAL_RELATION_TYPE = "external";
 
-    // Форматы вовлечения, при которых ПФС не учитывается в расчёте стоимости.
-    // Пара с PluginFuncStructureCalcService.SPECIAL_ENGAGEMENT_FORMATS.
-    private static final Set<String> SPECIAL_ENGAGEMENT_FORMATS = Set.of("В", "Вк", "Г");
-
     // Сообщение об ошибке (вариант A — единое сообщение, объединённый список ПФС)
     private static final String ERROR_HEADER = "У позиций в системе отсутствует ставка позиции";
 
     private final PublicEntityService entityService;
     private final RelationPropertiesConverter relationPropertiesConverter;
+    private final EngagementFormatRegistry engagementFormats;
 
     /**
      * @param rootEntity объект ФС, по которому запускается расчёт (стрим/кластер/команда).
@@ -218,7 +216,7 @@ public class FuncStructCalcDataValidator {
                 .map(rel -> relationPropertiesConverter.getRelationProperty(
                         rel.getProperties(), ENGAGEMENT_FORMAT_FIELD))
                 .filter(format -> !format.isEmpty())
-                .map(SPECIAL_ENGAGEMENT_FORMATS::contains)
+                .map(engagementFormats::isSpecial)
                 .orElse(false);
     }
 
