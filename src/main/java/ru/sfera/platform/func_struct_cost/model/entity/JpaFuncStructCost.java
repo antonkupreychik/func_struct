@@ -60,11 +60,11 @@ public class JpaFuncStructCost implements Serializable {
     @Column(name = "share")
     private BigDecimal share;
 
-    @Column(name = "work_days")
-    private Integer workDays;
+    @Column(name = "work_days", precision = 15, scale = 2)
+    private BigDecimal workDays;
 
-    @Column(name = "work_hours")
-    private Integer workHours;
+    @Column(name = "work_hours", precision = 15, scale = 2)
+    private BigDecimal workHours;
 
     @Column(name = "utilization_rate")
     private BigDecimal utilizationRate;

@@ -28,15 +28,17 @@ import java.util.Objects;
 public class FuncStructureCostCalendarService {
 
     public static final DateTimeFormatter DATE_TIME_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd");
-    public static final String DETAILED = "/detailed";
-    private final CommonTokenService tokenService;
-    private final FuncStructureCostCalendarServiceConfig calendarServiceConfig;
-    private final RestTemplate calendarRestTemplate;
+
+    private static final String DETAILED = "/detailed";
     private final String PATH_PERIOD = "/period";
     private final String WEEK_TYPE = "week_type";
     private final String START_DATE = "start_date";
     private final String END_DATE = "end_date";
-    int FIVE_DAY_WORK_WEEK = 0;
+    private final int FIVE_DAY_WORK_WEEK = 0;
+
+    private final CommonTokenService tokenService;
+    private final FuncStructureCostCalendarServiceConfig calendarServiceConfig;
+    private final RestTemplate calendarRestTemplate;
 
     public FuncStructureCostCalendarService(@Qualifier("calendarRestTemplate") RestTemplate calendarRestTemplate,
                                             @Qualifier("calendarTokenService") CommonTokenService tokenService,
@@ -83,7 +85,7 @@ public class FuncStructureCostCalendarService {
     private List<Month> getWorkDay(LocalDate date) {
         DetailedCalendarResponse response = fetchCalendarData(date.minusDays(1), date,
                 calendarServiceConfig.getUrl() + calendarServiceConfig.getCalendarEndpoint() +
-                PATH_PERIOD + DETAILED
+                        PATH_PERIOD + DETAILED
         );
         return response.getMonths().stream()
                 .filter(month -> month.getMonth() == date.getMonthValue())

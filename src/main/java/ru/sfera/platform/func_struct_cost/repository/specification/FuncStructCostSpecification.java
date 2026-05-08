@@ -59,13 +59,17 @@ public class FuncStructCostSpecification {
                 log.info("Apply period filter: hasYear={}, hasSuperSprint={}", hasYear, hasSuperSprint);
 
                 if (hasYear && hasSuperSprint) {
+                    List<Predicate> orPredicates = new ArrayList<>();
                     if (years != null && !years.isEmpty()) {
-                        log.info("Apply year IN {}", years);
-                        predicates.add(root.get("year").in(years));
+                        log.info("Apply year IN {} (OR branch)", years);
+                        orPredicates.add(root.get("year").in(years));
                     }
                     if (superSprintNumbers != null && !superSprintNumbers.isEmpty()) {
-                        log.info("Apply superSprint IN {}", superSprintNumbers);
-                        predicates.add(root.get("superSprint").in(superSprintNumbers));
+                        log.info("Apply superSprint IN {} (OR branch)", superSprintNumbers);
+                        orPredicates.add(root.get("superSprint").in(superSprintNumbers));
+                    }
+                    if (!orPredicates.isEmpty()) {
+                        predicates.add(cb.or(orPredicates.toArray(new Predicate[0])));
                     }
                 } else if (hasYear) {
                     if (years != null && !years.isEmpty()) {

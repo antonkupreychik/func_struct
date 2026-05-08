@@ -4,8 +4,11 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Component;
 import ru.sfera.platform.core.api.entity.service.PublicEntityService;
+import ru.sfera.platform.domain.entity.Entity;
 import ru.sfera.platform.func_struct_cost.exception.ValidationException;
 import ru.sfera.platform.team.api.common.service.CatalogService;
+
+import java.util.Map;
 
 import static ru.sfera.platform.func_struct_cost.service.PluginFuncStructureCalcService.CALC_ENTITY_TYPES;
 
@@ -79,12 +82,11 @@ public class FuncStructCalcValidator {
     }
 
     private void validateYear(Integer year) {
-        var results = catalogService.getCatalogByType(
-                YEAR_TYPE,
-                "name = '%s'".formatted(year),
-                Pageable.ofSize(1)
-        );
-        if (results.isEmpty()) {
+        String yearAsName = String.valueOf(year);
+        Map<String, Entity> yearCatalog = catalogService.getCatalogByType(YEAR_TYPE);
+        boolean found = yearCatalog != null && yearCatalog.values().stream()
+                .anyMatch(entity -> entity != null && yearAsName.equals(entity.getName()));
+        if (!found) {
             throw new ValidationException(
                     "Не найден год",
                     "В справочнике year не найден этот год"

@@ -34,8 +34,8 @@ public class FuncStructCostGroupedDto {
         BigDecimal cost = BigDecimal.ZERO;
         BigDecimal rate;
         BigDecimal share;
-        Integer workDays;
-        Integer workHours;
+        BigDecimal workDays;
+        BigDecimal workHours;
         BigDecimal utilizationRate;
         BigDecimal providedPositionCount;
         BigDecimal externalProvidedPositionCount;

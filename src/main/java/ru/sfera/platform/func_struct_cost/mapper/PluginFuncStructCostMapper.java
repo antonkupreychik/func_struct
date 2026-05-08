@@ -17,6 +17,7 @@ public interface PluginFuncStructCostMapper {
 
     default FuncStructCostGroupedDto toGroupedDto(List<JpaFuncStructCost> costs,
                                                   Map<Long, ReadOnlyEntity> entityMap,
+                                                  Map<String, String> periodNames,
                                                   User user) {
         if (costs == null || costs.isEmpty()) {
             return null;
@@ -36,7 +37,7 @@ public interface PluginFuncStructCostMapper {
         dto.setCalculationId(sample.getCalculationId());
         dto.setIncludeTechSprint(sample.getIncludeTechSprint());
 
-        dto.setPeriod(resolvePeriod(sample));
+        dto.setPeriod(resolvePeriodName(sample, periodNames));
         dto.setPeriodNumber(resolvePeriodNumber(sample));
 
         dto.setCostsByEntity(costs
@@ -78,9 +79,9 @@ public interface PluginFuncStructCostMapper {
         return dto;
     }
 
-    private String resolvePeriod(JpaFuncStructCost sample) {
+    private String resolvePeriodName(JpaFuncStructCost sample, Map<String, String> periodNames) {
         if (sample.getSuperSprint() != null) {
-            return sample.getSuperSprint();
+            return periodNames.getOrDefault(sample.getSuperSprint(), sample.getSuperSprint());
         }
         if (sample.getStartDate() != null) {
             return String.valueOf(sample.getStartDate().getYear());
@@ -89,6 +90,12 @@ public interface PluginFuncStructCostMapper {
     }
 
     private String resolvePeriodNumber(JpaFuncStructCost sample) {
-        return resolvePeriod(sample);
+        if (sample.getSuperSprint() != null) {
+            return sample.getSuperSprint();
+        }
+        if (sample.getStartDate() != null) {
+            return String.valueOf(sample.getStartDate().getYear());
+        }
+        return null;
     }
 }
