@@ -16,21 +16,26 @@ import ru.sfera.platform.func_struct_cost.mapper.PluginFuncStructCostMapper;
 import ru.sfera.platform.func_struct_cost.model.dto.FuncStructCostGroupedDto;
 import ru.sfera.platform.func_struct_cost.model.dto.FuncStructurePeriodDates;
 import ru.sfera.platform.func_struct_cost.model.entity.JpaFuncStructCost;
+import ru.sfera.platform.func_struct_cost.model.entity.JpaRateChangeHistory;
 import ru.sfera.platform.func_struct_cost.repository.FuncStructCostRepository;
+import ru.sfera.platform.func_struct_cost.repository.RateChangeHistoryRepository;
 import ru.sfera.platform.func_struct_cost.service.calc.CalculationContext;
 import ru.sfera.platform.func_struct_cost.service.calc.EngagementFormatRegistry;
+import ru.sfera.platform.func_struct_cost.service.calc.PsnAssignmentInfo;
+import ru.sfera.platform.func_struct_cost.service.calc.PsnCostCalculator;
+import ru.sfera.platform.func_struct_cost.service.calc.PsnPositionCountCalculator;
+import ru.sfera.platform.func_struct_cost.service.calc.PsnRowBuilder;
+import ru.sfera.platform.func_struct_cost.service.calc.RatePeriodResolver;
+import ru.sfera.platform.func_struct_cost.service.calc.WorkingDaysCalculator;
 import ru.sfera.platform.func_struct_cost.service.comparator.PathComparator;
 import ru.sfera.platform.func_struct_cost.service.comparator.TeamPathComparator;
 import ru.sfera.platform.func_struct_cost.validator.FuncStructCalcDataValidator;
 import ru.sfera.platform.readonly.entity.ReadOnlyEntity;
 import ru.sfera.platform.readonly.entity.ReadOnlyRelation;
 import ru.sfera.platform.repositories.entity.EntityRepository;
-import ru.sfera.platform.team.api.common.repository.RateHistoryRepository;
 import ru.sfera.platform.team.api.common.service.CatalogService;
 import ru.sfera.platform.team.api.common.utils.CustomFieldsUtil;
 import ru.sfera.platform.team.api.common.utils.RelationPropertiesConverter;
-import ru.sfera.platform.team.api.finances.model.dto.Day;
-import ru.sfera.platform.team.api.finances.model.dto.Month;
 import ru.sfera.platform.team.api.security.utils.AuthenticationExtractor;
 
 import java.math.BigDecimal;
@@ -40,11 +45,9 @@ import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
@@ -67,8 +70,6 @@ import static ru.sfera.platform.team.api.finances.util.FuncStructConstants.SUPER
 public class PluginFuncStructureCalcService {
 
     public static final List<String> CALC_ENTITY_TYPES = List.of("stream", "cluster", "team");
-    private static final int STATIC_DAYS = 1;
-    private static final int WORK_HOURS = 8;
 
     // Коды кастомных полей для расчёта периода с учётом технических спринтов.
     // На сущности superSprint поля имеют тип STRING (хранятся как ISO yyyy-MM-dd),
@@ -89,11 +90,18 @@ public class PluginFuncStructureCalcService {
     private final PublicEntityService entityService;
     private final PluginFuncStructCostMapper funcStructCostMapper;
     private final PluginFinanceFuncStructProperties financeFuncStructProperties;
-    private final RateHistoryRepository rateHistoryRepository;
     private final CatalogService catalogService;
     private final DomainContextAware domainContextAware;
     private final FuncStructCalcDataValidator dataValidator;
     private final EngagementFormatRegistry engagementFormats;
+
+    // === Новый pipeline расчёта стоимости ПФС (ТЗ POST 3.4.1) === //
+    private final RateChangeHistoryRepository rateChangeHistoryRepository;
+    private final RatePeriodResolver ratePeriodResolver;
+    private final PsnCostCalculator psnCostCalculator;
+    private final PsnPositionCountCalculator psnPositionCountCalculator;
+    private final PsnRowBuilder psnRowBuilder;
+
     private final PathComparator pathComparator = new TeamPathComparator();
 
     protected boolean isEntityTypeCorrect(String entityTypeCode) {
@@ -155,7 +163,17 @@ public class PluginFuncStructureCalcService {
                 return;
             }
 
-            // Контекст одного запуска расчёта — заменяет 7 отдельных параметров рекурсии.
+            // Один REST-вызов в производственный календарь на весь расчёт.
+            // Все подпериоды считаются локально из non-working set.
+            WorkingDaysCalculator workingDays = WorkingDaysCalculator.forPeriod(
+                    calendarService, cost.getStartDate(), cost.getEndDate());
+
+            // Текущий пользователь и коэффициент утилизации — также один раз на расчёт.
+            Long currentUserId = userService.getUser(
+                    AuthenticationExtractor.getPrincipal()).getId();
+            BigDecimal utilizationRate = financeFuncStructProperties.getUtilizationRate();
+
+            // Контекст одного запуска расчёта.
             CalculationContext ctx = new CalculationContext(
                     cost.getStartDate(),
                     cost.getEndDate(),
@@ -163,7 +181,10 @@ public class PluginFuncStructureCalcService {
                     cost.getYear(),
                     cost.getIncludeTechSprint(),
                     cost.getCalculationId(),
-                    costToSave
+                    costToSave,
+                    workingDays,
+                    currentUserId,
+                    utilizationRate
             );
 
             // Расчёт по поддереву root-сущности. Сама строка root уже сохранена
@@ -277,12 +298,20 @@ public class PluginFuncStructureCalcService {
 
     /**
      * Считает суммарную стоимость ПФС, привязанных напрямую к {@code entity}
-     * через teamRole/teamLeaderRole-связи. Внутри для каждой ПФС вызывает
-     * {@code funcPositionPrice}, который сохраняет строку в {@code ctx.costToSave()}.
+     * через teamRole/teamLeaderRole-связи. Для каждой ПФС вызывает
+     * {@link #calculatePsnRow}, который собирает строку в {@code ctx.costToSave()}.
+     *
+     * <p>ТЗ 3.4.1: «Не принадлежат объектам ФС в статусе Архив». Здесь это
+     * означает — если непосредственный родитель ПФС ({@code entity})
+     * находится в архиве, его прямые ПФС в расчёт не идут.
      *
      * @return сумма стоимости прямых ПФС
      */
     private BigDecimal calculateDirectPsnsCost(ReadOnlyEntity entity, String path, CalculationContext ctx) {
+        if (isInArchive(entity)) {
+            log.debug("Родитель {} в архиве — прямые ПФС не учитываются", entity.getNumber());
+            return BigDecimal.ZERO;
+        }
         BigDecimal sum = BigDecimal.ZERO;
         for (ReadOnlyRelation rel : entity.getDirectRelations()) {
             if (!isRoleCorrect(rel.getRelationType().getCode())) {
@@ -292,40 +321,129 @@ public class PluginFuncStructureCalcService {
             if (!isFuncPositionInCorrectStatus(psn)) {
                 continue;
             }
-            sum = sum.add(calculateSinglePsnCost(psn, entity, path, ctx));
+            sum = sum.add(calculatePsnRow(psn, entity, path, ctx));
         }
         return sum;
     }
 
     /**
-     * Резолвит формат вовлечения у ПФС и считает её стоимость через
-     * {@code funcPositionPrice}.
+     * Полный pipeline расчёта одной ПФС (ТЗ POST 3.4.1):
+     * <ol>
+     *   <li>Собираем все назначения ПФС ({@link PsnAssignmentInfo});</li>
+     *   <li>Определяем формат вовлечения (для флага {@code specialEngagementFormat});</li>
+     *   <li>Подтягиваем историю ставок из {@code rate_change_history};</li>
+     *   <li>{@link RatePeriodResolver} режет историю на активные сегменты;</li>
+     *   <li>{@link PsnCostCalculator} считает {@code cost} и {@code psnWorkDays};</li>
+     *   <li>{@link PsnPositionCountCalculator} считает 4 поля численности;</li>
+     *   <li>{@link PsnRowBuilder} собирает строку {@link JpaFuncStructCost}
+     *       и кладёт её в {@code ctx.costToSave()}.</li>
+     * </ol>
      *
-     * <p>Логика выбора формата (сохраняет поведение старого кода):
-     * <ul>
-     *     <li>Если первое назначение отсутствует ИЛИ engagementFormat пустой —
-     *         считаем через {@code funcPositionPrice} с пустым форматом.</li>
-     *     <li>Если формат непустой и валидный
-     *         (default OR special) — считаем с этим форматом.</li>
-     *     <li>Если формат непустой, но не входит ни в default, ни в special —
-     *         ПФС полностью пропускается (стоимость 0).</li>
-     * </ul>
-     *
-     * @return стоимость одной ПФС (или 0 если формат вовлечения отбракован)
+     * @return стоимость ПФС для агрегации родителем
+     *         (0 если cost = null, т.е. для internal/fixPrice/специальных форматов)
      */
-    private BigDecimal calculateSinglePsnCost(ReadOnlyEntity psn, ReadOnlyEntity parent,
-                                              String path, CalculationContext ctx) {
+    private BigDecimal calculatePsnRow(ReadOnlyEntity psn, ReadOnlyEntity parent,
+                                        String parentPath, CalculationContext ctx) {
+        // 1. Атрибуты самой ПФС
+        String positionType = readString(psn, "positionType");
+        boolean fixPrice = readBoolean(psn, "fixPrice");
+        BigDecimal share = readBigDecimal(psn, "share", BigDecimal.ONE);
+        BigDecimal plannedRate = readBigDecimal(psn, "plannedRate", null);
+        LocalDate psnStartDate = (LocalDate) psn.getCustomFieldsValueByCode("startDate");
+        LocalDate psnEndDate = (LocalDate) psn.getCustomFieldsValueByCode("endDate");
+
+        // 2. Все назначения ПФС (для PositionCountCalculator)
+        List<PsnAssignmentInfo> allAssignments = collectAssignments(psn);
+
+        // 3. Формат вовлечения первого назначения — для флага specialEngagementFormat.
+        // ТЗ говорит «engagementFormat not in (В, Вк, Г)» как условие выборки.
+        // В коде это превращается в флаг: если special — cost становится null.
         String engagementFormat = resolveFirstAssignmentEngagementFormat(psn);
+        boolean specialFormat = !engagementFormat.isEmpty()
+                && engagementFormats.isSpecial(engagementFormat);
 
-        if (engagementFormat.isEmpty()) {
-            return funcPositionPrice(psn, parent, "", path, ctx);
-        }
+        // 4. История ставок (только external + provided/closed нужны резолверу,
+        // фильтр делаем здесь, до вызова).
+        List<JpaRateChangeHistory> history = "external".equals(positionType)
+                ? rateChangeHistoryRepository.findActiveByFuncPositionIdInPeriod(
+                        psn.getId(), ctx.periodStartDate(), ctx.periodEndDate())
+                : List.of();
 
-        boolean isFormatRecognised = engagementFormats.isRecognised(engagementFormat);
-        if (!isFormatRecognised) {
-            return BigDecimal.ZERO;
+        List<PsnAssignmentInfo> externalProvidedClosed = allAssignments.stream()
+                .filter(a -> "provided".equals(a.status()) || "closed".equals(a.status()))
+                .toList();
+
+        // 5. Pipeline
+        RatePeriodResolver.Result rateResult = ratePeriodResolver.resolve(
+                history, externalProvidedClosed, ctx.workingDays());
+
+        PsnCostCalculator.CostResult costResult = psnCostCalculator.calculate(
+                positionType, fixPrice, specialFormat,
+                plannedRate, share, psnStartDate, psnEndDate,
+                rateResult, ctx.workingDays());
+
+        PsnPositionCountCalculator.PositionCounts counts = psnPositionCountCalculator.calculate(
+                positionType, fixPrice, share,
+                psnStartDate, psnEndDate,
+                allAssignments, ctx.workingDays());
+
+        // 6. Сборка и сохранение строки
+        var psnInput = new PsnRowBuilder.PsnRowInput(
+                psn.getId(), psn.getNumber(), parent.getId(), share, parentPath);
+        JpaFuncStructCost row = psnRowBuilder.build(
+                psnInput, costResult, counts, ctx,
+                ctx.currentUserId(), ctx.utilizationRate());
+        ctx.costToSave().add(row);
+
+        log.debug("ПФС {}: cost={}, work_days={}, counts={}",
+                psn.getNumber(), costResult.cost(),
+                BigDecimal.valueOf(costResult.psnWorkDays()).multiply(share), counts);
+
+        // 7. Для агрегации возвращаем cost (null трактуем как 0)
+        return costResult.cost() != null ? costResult.cost() : BigDecimal.ZERO;
+    }
+
+    /**
+     * Собирает информацию обо всех назначениях (internal/external) ПФС
+     * в форму, удобную для калькуляторов.
+     *
+     * <p>Назначения с невалидным {@code startDate} или {@code share}
+     * пропускаются (с warn в лог) — без них формула не имеет смысла.
+     */
+    private List<PsnAssignmentInfo> collectAssignments(ReadOnlyEntity psn) {
+        List<PsnAssignmentInfo> result = new ArrayList<>();
+        for (ReadOnlyRelation rel : psn.getDirectRelations()) {
+            if (!RESOURCES_ASSIGNMENT_RELATION_TYPES.contains(rel.getRelationType().getCode())) {
+                continue;
+            }
+            ReadOnlyEntity assignmentEntity = rel.getRelatedEntity();
+            if (assignmentEntity == null) {
+                continue;
+            }
+            String status = CustomFieldsUtil.getStatusCode(assignmentEntity);
+            if (status == null) {
+                continue;
+            }
+
+            LocalDate startDate = parseRelationDate(rel, "startDate");
+            if (startDate == null) {
+                log.warn("ПФС {}: назначение {} без startDate, пропускаю",
+                        psn.getNumber(), assignmentEntity.getNumber());
+                continue;
+            }
+            LocalDate endDate = parseRelationDate(rel, "endDate");
+
+            BigDecimal share = parseRelationBigDecimal(rel, "share");
+            if (share == null) {
+                log.warn("ПФС {}: назначение {} без share, использую 1",
+                        psn.getNumber(), assignmentEntity.getNumber());
+                share = BigDecimal.ONE;
+            }
+
+            result.add(new PsnAssignmentInfo(
+                    assignmentEntity.getId(), status, startDate, endDate, share));
         }
-        return funcPositionPrice(psn, parent, engagementFormat, path, ctx);
+        return result;
     }
 
     /**
@@ -341,231 +459,81 @@ public class PluginFuncStructureCalcService {
                 .orElse("");
     }
 
+    /**
+     * Статусы ПФС, попадающие в расчёт стоимости (ТЗ 3.4.1 шаг 1):
+     * {@code provided / need / closed / (draft AND isPlanned=true)}.
+     *
+     * <p>Синхронизировано с {@code FuncStructCalcDataValidator.isPsnStatusValid}.
+     */
     private boolean isFuncPositionInCorrectStatus(ReadOnlyEntity entity) {
-        boolean isPlanned = entity.getCustomFieldsValueByCode("isPlanned") != null &&
-                (boolean) entity.getCustomFieldsValueByCode("isPlanned");
-        var statusCode = CustomFieldsUtil.getStatusCode(entity);
-        return "funcPosition".equals(entity.getType().getCode())
-                && !financeFuncStructProperties.getNotCollectedFuncPositionStatuses().contains(statusCode)
-                && (!statusCode.equals("draft") || isPlanned);
+        if (!"funcPosition".equals(entity.getType().getCode())) {
+            return false;
+        }
+        String statusCode = CustomFieldsUtil.getStatusCode(entity);
+        if ("provided".equals(statusCode)
+                || "need".equals(statusCode)
+                || "closed".equals(statusCode)) {
+            return true;
+        }
+        if ("draft".equals(statusCode)) {
+            Object isPlanned = entity.getCustomFieldsValueByCode("isPlanned");
+            return Boolean.TRUE.equals(isPlanned);
+        }
+        return false;
     }
 
-    private static boolean isFuncPositionInFixPrice(ReadOnlyEntity entity) {
-        var isFixPrice = entity.getSingleCustomFieldsValueByCode("fixPrice") != null &&
-                (boolean) entity.getCustomFieldsValueByCode("fixPrice");
-        return "funcPosition".equals(entity.getType().getCode()) && isFixPrice;
+    private static boolean isInArchive(ReadOnlyEntity entity) {
+        return "archive".equals(CustomFieldsUtil.getStatusCode(entity));
     }
 
-    private BigDecimal funcPositionPrice(
-            ReadOnlyEntity funcPosition,
-            ReadOnlyEntity parent,
-            String engagementFormat,
-            String path,
-            CalculationContext ctx
-    ) {
-        // Распаковываем контекст в локальные переменные — формула расчёта
-        // ниже исторически написана на отдельных параметрах. В Фазе 4.3
-        // формула будет переписана и эти промежуточные переменные исчезнут.
-        LocalDate periodStartDate = ctx.periodStartDate();
-        LocalDate periodEndDate = ctx.periodEndDate();
-        String superSprint = ctx.superSprint();
-        Integer year = ctx.year();
-        Boolean includeTechSprint = ctx.includeTechSprint();
-        UUID calculationId = ctx.calculationId();
-        List<JpaFuncStructCost> costToSave = ctx.costToSave();
+    // ===== Хелперы чтения данных из ReadOnlyEntity / ReadOnlyRelation ===== //
 
-        log.debug("Расчёт стоимости позиции {}", funcPosition.getNumber());
-        log.debug("Период расчёта из запроса: {} - {}", periodStartDate, periodEndDate);
-        LocalDate startDate = periodStartDate;
-        LocalDate endDate = periodEndDate;
-
-        var assignmentRelations = funcPosition.getDirectRelations().stream()
-                .filter(relation -> List.of("internal", "external").contains(relation.getRelationType().getCode()))
-                .findFirst()
-                .orElse(null);
-        BigDecimal share = new BigDecimal(1);
-        if (assignmentRelations != null) {
-            log.debug("Назначение на позицию: {}", assignmentRelations.getRelatedEntity().getNumber());
-            String shareFromRelation = relationPropertiesConverter
-                    .getRelationProperty(assignmentRelations.getProperties(), "share");
-            if (!shareFromRelation.isEmpty()) {
-                share = new BigDecimal(shareFromRelation);
-                log.debug("share из назначения: {}", shareFromRelation);
-            }
-            LocalDate relationStartDate = LocalDate.parse(relationPropertiesConverter
-                    .getRelationProperty(assignmentRelations.getProperties(), "startDate"));
-            if (relationStartDate.isAfter(startDate)) {
-                startDate = relationStartDate;
-                log.debug("startDate из назначения: {}", startDate);
-            }
-            if (funcPosition.getCustomFieldsValueByCode("startDate") != null) {
-                LocalDate positionStartDate = (LocalDate) funcPosition.getCustomFieldsValueByCode("startDate");
-                if (positionStartDate.isAfter(startDate)) {
-                    startDate = positionStartDate;
-                    log.debug("startDate из позиции: {}", startDate);
-                }
-            }
-            var endDateProperty = relationPropertiesConverter.getRelationProperty(assignmentRelations.getProperties(), "endDate");
-            LocalDate relationEndDate = !endDateProperty.isEmpty() ? LocalDate.parse(endDateProperty) : null;
-            if (relationEndDate != null && relationEndDate.isBefore(endDate)) {
-                endDate = relationEndDate;
-                log.debug("endDate из назначения: {}", endDate);
-            }
-            if (funcPosition.getCustomFieldsValueByCode("endDate") != null) {
-                LocalDate positionEndDate = (LocalDate) funcPosition.getCustomFieldsValueByCode("endDate");
-                if (positionEndDate.isBefore(endDate)) {
-                    endDate = positionEndDate;
-                    log.debug("endDate из позиции: {}", endDate);
-                }
-            }
-        } else {
-            log.debug("Назначение на позицию отсутствует");
-            if (funcPosition.getCustomFieldsValueByCode("startDate") != null) {
-                LocalDate positionStartDate = (LocalDate) funcPosition.getCustomFieldsValueByCode("startDate");
-                if (positionStartDate.isAfter(startDate)) {
-                    startDate = positionStartDate;
-                    log.debug("startDate из позиции: {}", startDate);
-                }
-            }
-            if (funcPosition.getCustomFieldsValueByCode("endDate") != null) {
-                LocalDate positionEndDate = (LocalDate) funcPosition.getCustomFieldsValueByCode("endDate");
-                if (positionEndDate.isBefore(endDate)) {
-                    endDate = positionEndDate;
-                    log.debug("endDate из позиции: {}", endDate);
-                }
-            }
-        }
-        if (startDate.isAfter(periodEndDate) || endDate.isBefore(periodStartDate)) {
-            log.debug("Дата назначения/позиции не входит в запрошенный период, стоимость позиции равна нулю");
-            costToSave.add(JpaFuncStructCost.builder()
-                    .entityId(funcPosition.getId())
-                    .parentId(parent.getId())
-                    .rate(BigDecimal.ZERO)
-                    .share(share)
-                    .workDays(BigDecimal.ZERO)
-                    .workHours(BigDecimal.valueOf(WORK_HOURS))
-                    .utilizationRate(financeFuncStructProperties.getUtilizationRate())
-                    .cost(BigDecimal.ZERO)
-                    .createDate(LocalDateTime.now())
-                    .createdById(userService.getUser(AuthenticationExtractor.getPrincipal()).getId())
-                    .startDate(periodStartDate)
-                    .endDate(periodEndDate)
-                    .superSprint(superSprint)
-                    .year(year)
-                    .includeTechSprint(includeTechSprint)
-                    .status(DONE)
-                    .path("%s.%s".formatted(path, funcPosition.getNumber()))
-                    .calculationId(calculationId)
-                    .build()
-            );
-            return BigDecimal.ZERO;
-        }
-        var rate = calculateResourceRate(assignmentRelations, startDate, endDate);
-        log.debug("rate = {}", rate);
-        int workDays = rate != null ? STATIC_DAYS : calendarService.getWorkDays(startDate, endDate);
-        log.debug("workDays = {}", workDays);
-
-        if (rate == null) {
-            Object plannedRate = funcPosition.getCustomFieldsValueByCode("plannedRate");
-            if (plannedRate != null) {
-                rate = new BigDecimal(plannedRate.toString());
-                log.debug("rate = plannedRate = {}", rate);
-            }
-        }
-        if (rate == null) {
-            rate = BigDecimal.ZERO;
-        }
-
-        var isFuncPositionInFixPrice = isFuncPositionInFixPrice(funcPosition);
-        BigDecimal positionCost = engagementFormats.isSpecial(engagementFormat) || isFuncPositionInFixPrice
-                ? BigDecimal.ZERO
-                : rate.multiply(share)
-                .multiply(new BigDecimal(workDays))
-                .multiply(BigDecimal.valueOf(WORK_HOURS))
-                .multiply(financeFuncStructProperties.getUtilizationRate());
-        if (positionCost.equals(BigDecimal.ZERO)) {
-            log.debug("Стоимость позиции равна нулю, engagementFormat = {}, isFuncPositionInFixPrice = {}",
-                    engagementFormat, isFuncPositionInFixPrice);
-        } else {
-            log.debug("Стоимость позиции = {} * {} * {} * {} * {} = {}",
-                    rate, share, workDays, WORK_HOURS, financeFuncStructProperties.getUtilizationRate(), positionCost);
-        }
-
-        costToSave.add(JpaFuncStructCost.builder()
-                .entityId(funcPosition.getId())
-                .parentId(parent.getId())
-                .rate(rate)
-                .share(share)
-                .workDays(BigDecimal.valueOf(workDays))
-                .workHours(BigDecimal.valueOf(WORK_HOURS))
-                .utilizationRate(financeFuncStructProperties.getUtilizationRate())
-                .cost(positionCost)
-                .createDate(LocalDateTime.now())
-                .createdById(userService.getUser(AuthenticationExtractor.getPrincipal()).getId())
-                .startDate(periodStartDate)
-                .endDate(periodEndDate)
-                .superSprint(superSprint)
-                .year(year)
-                .includeTechSprint(includeTechSprint)
-                .status(DONE)
-                .path("%s.%s".formatted(path, funcPosition.getNumber()))
-                .calculationId(calculationId)
-                .build()
-        );
-        return positionCost;
+    private static String readString(ReadOnlyEntity e, String code) {
+        Object v = e.getCustomFieldsValueByCode(code);
+        return v == null ? null : v.toString();
     }
 
+    private static boolean readBoolean(ReadOnlyEntity e, String code) {
+        Object v = e.getCustomFieldsValueByCode(code);
+        return v instanceof Boolean b && b;
+    }
 
-    private BigDecimal calculateResourceRate(ReadOnlyRelation psnToRelation, LocalDate startDate, LocalDate endDate) {
-        if (psnToRelation == null) {
-            log.debug("Назначение не найдено");
+    private static BigDecimal readBigDecimal(ReadOnlyEntity e, String code, BigDecimal defaultValue) {
+        Object v = e.getCustomFieldsValueByCode(code);
+        if (v == null) {
+            return defaultValue;
+        }
+        try {
+            return new BigDecimal(v.toString());
+        } catch (NumberFormatException ex) {
+            return defaultValue;
+        }
+    }
+
+    private LocalDate parseRelationDate(ReadOnlyRelation rel, String property) {
+        String raw = relationPropertiesConverter.getRelationProperty(rel.getProperties(), property);
+        if (raw == null || raw.isBlank()) {
             return null;
         }
-        var rateHistories = rateHistoryRepository.findRateHistoryByDatesAndAssignmentId(psnToRelation.getId(), startDate, endDate);
-        if (rateHistories.isEmpty()) {
-            log.debug("Пустая история ставок, rate = null");
+        try {
+            return LocalDate.parse(raw);
+        } catch (DateTimeParseException ex) {
+            log.warn("Не удалось распарсить дату {} = '{}' в связи", property, raw);
             return null;
         }
-        var nonWorkingMap = initNonWorkingDaysMap(startDate, endDate);
-        if (nonWorkingMap.isEmpty()) {
-            log.debug("nonWorkingMap.isEmpty(),  rate = null");
+    }
+
+    private BigDecimal parseRelationBigDecimal(ReadOnlyRelation rel, String property) {
+        String raw = relationPropertiesConverter.getRelationProperty(rel.getProperties(), property);
+        if (raw == null || raw.isBlank()) {
             return null;
         }
-        return rateHistories
-                .stream()
-                .map(rateHistory -> {
-                    var rateStart = rateHistory.getStartDate().isBefore(startDate) ? startDate : rateHistory.getStartDate();
-                    var rateEnd = rateHistory.getEndDate() == null || rateHistory.getEndDate().isAfter(endDate) ? endDate : rateHistory.getEndDate();
-                    long workingDaysCount = rateStart.datesUntil(rateEnd.plusDays(1))
-                            .filter(date -> !isNonWorkingDay(date, nonWorkingMap))
-                            .count();
-                    return Optional.ofNullable(rateHistory.getRate()).orElse(BigDecimal.ZERO).multiply(BigDecimal.valueOf(workingDaysCount));
-                })
-                .reduce(BigDecimal::add)
-                .orElse(null);
-    }
-
-
-    private boolean isNonWorkingDay(LocalDate date, Map<Integer, Set<Integer>> nonWorkingMap) {
-        var days = nonWorkingMap.get(date.getMonthValue());
-        return days != null && days.contains(date.getDayOfMonth());
-    }
-
-    private Map<Integer, Set<Integer>> initNonWorkingDaysMap(LocalDate startDate, LocalDate endDate) {
-        return calendarService.getNonWorkingDays(startDate, endDate)
-                .stream()
-                .collect(
-                        Collectors.toMap(
-                                Month::getMonth,
-                                month -> month.getDays().stream()
-                                        .filter(day -> !day.getIsWorking())
-                                        .map(Day::getDate)
-                                        .map(LocalDate::getDayOfMonth)
-                                        .collect(toSet()),
-                                (existing, replacement) -> existing,
-                                HashMap::new
-                        )
-                );
+        try {
+            return new BigDecimal(raw);
+        } catch (NumberFormatException ex) {
+            log.warn("Невалидное BigDecimal значение {} = '{}' в связи", property, raw);
+            return null;
+        }
     }
 
     @Transactional
