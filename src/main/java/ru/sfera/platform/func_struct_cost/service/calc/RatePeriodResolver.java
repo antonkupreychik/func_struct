@@ -1,6 +1,7 @@
 package ru.sfera.platform.func_struct_cost.service.calc;
 
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.stereotype.Component;
 import ru.sfera.platform.func_struct_cost.model.entity.JpaRateChangeHistory;
 
 import java.math.BigDecimal;
@@ -52,6 +53,7 @@ import java.util.stream.Collectors;
  * </pre>
  */
 @Slf4j
+@Component
 public final class RatePeriodResolver {
 
     public record AssignmentInfo(

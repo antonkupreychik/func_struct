@@ -1,5 +1,6 @@
 package ru.sfera.platform.func_struct_cost.service.calc;
 
+import org.springframework.stereotype.Component;
 import ru.sfera.platform.func_struct_cost.model.dto.CalcStatus;
 import ru.sfera.platform.func_struct_cost.model.entity.JpaFuncStructCost;
 
@@ -45,6 +46,7 @@ import java.util.Objects;
  * <p>Класс без полей и Spring-зависимостей — чистый маппер,
  * легко тестируется в изоляции.
  */
+@Component
 public final class PsnRowBuilder {
 
     private static final int WORK_HOURS_PER_DAY = 8;

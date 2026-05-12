@@ -21,7 +21,6 @@ import ru.sfera.platform.func_struct_cost.service.comparator.PathComparator;
 import ru.sfera.platform.func_struct_cost.service.comparator.TeamPathComparator;
 import ru.sfera.platform.readonly.entity.ReadOnlyEntity;
 import ru.sfera.platform.repositories.entity.EntityRepository;
-import ru.sfera.platform.team.api.common.repository.RateHistoryRepository;
 import ru.sfera.platform.team.api.common.service.CatalogService;
 import ru.sfera.platform.team.api.common.utils.RelationPropertiesConverter;
 import ru.sfera.platform.team.api.security.utils.AuthenticationExtractor;
@@ -43,7 +42,6 @@ public class PluginFuncStructureCalcHierarchyCostService {
     private final CustomUserService userService;
     private final PublicEntityService entityService;
     private final PluginFuncStructCostMapper funcStructCostMapper;
-    private final RateHistoryRepository rateHistoryRepository;
     private final CatalogService catalogService;
     private final DomainContextAware domainContextAware;
     private final PathComparator pathComparator = new TeamPathComparator();

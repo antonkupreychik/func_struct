@@ -46,6 +46,9 @@ class PsnRowBuilderTest {
     @BeforeEach
     void setup() {
         builder = new PsnRowBuilder();
+        // Builder использует только period*/superSprint/year/includeTechSprint/calculationId.
+        // Поля workingDays/currentUserId/utilizationRate, добавленные в шаге 7,
+        // в Builder не читаются — передаём null, чтобы не тянуть лишних зависимостей в тест.
         ctx = new CalculationContext(
                 PERIOD_START,
                 PERIOD_END,
@@ -53,7 +56,10 @@ class PsnRowBuilderTest {
                 2026,                    // year (Integer — пока, см. p15 в открытых вопросах)
                 Boolean.FALSE,           // includeTechSprint
                 CALC_ID,
-                new ArrayList<>()        // costToSave (не используется в Builder)
+                new ArrayList<>(),       // costToSave (не используется в Builder)
+                null,                    // workingDays (не нужен Builder'у)
+                null,                    // currentUserId (приходит отдельным параметром в build())
+                null                     // utilizationRate (тоже отдельным параметром)
         );
     }
 

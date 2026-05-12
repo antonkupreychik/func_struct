@@ -49,6 +49,7 @@ import java.util.Set;
  * для каждой ПФС.
  */
 @Slf4j
+@org.springframework.stereotype.Component
 public final class PsnPositionCountCalculator {
 
     /**

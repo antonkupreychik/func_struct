@@ -1,6 +1,7 @@
 package ru.sfera.platform.func_struct_cost.service.calc;
 
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
@@ -39,6 +40,7 @@ import java.util.Objects;
  * и средней {@code rate} (= cost / (work_days × 8)).
  */
 @Slf4j
+@Component
 public final class PsnCostCalculator {
 
     private static final String INTERNAL = "internal";
