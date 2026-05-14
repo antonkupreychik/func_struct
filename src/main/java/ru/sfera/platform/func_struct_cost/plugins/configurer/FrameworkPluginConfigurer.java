@@ -10,7 +10,6 @@ import ru.sfera.platform.core.api.domains.DomainContextAware;
 import ru.sfera.platform.core.api.entity.service.PublicEntityService;
 import ru.sfera.platform.repositories.UserRepository;
 import ru.sfera.platform.repositories.entity.EntityRepository;
-import ru.sfera.platform.team.api.common.repository.RateHistoryRepository;
 import ru.sfera.platform.team.api.common.service.CatalogService;
 import ru.sfera.platform.team.api.common.utils.RelationPropertiesConverter;
 
@@ -22,7 +21,9 @@ public class FrameworkPluginConfigurer implements IPluginConfigurer {
         bootstrap.importBeanFromMainContext(pluginApplicationContext, CatalogService.class);
         bootstrap.importBeanFromMainContext(pluginApplicationContext, CacheManager.class);
         bootstrap.importBeanFromMainContext(pluginApplicationContext, RelationPropertiesConverter.class);
-        bootstrap.importBeanFromMainContext(pluginApplicationContext, RateHistoryRepository.class);
+        // RateHistoryRepository больше не импортируется из main context —
+        // плагин ходит в teams.rate_change_history через собственный
+        // RateChangeHistoryRepository (см. ТЗ POST 3.4.1).
         bootstrap.importBeanFromMainContext(pluginApplicationContext, DomainContextAware.class);
         bootstrap.importBeanFromMainContext(pluginApplicationContext, EntityRepository.class);
         bootstrap.importBeanFromMainContext(pluginApplicationContext, UserRepository.class);
