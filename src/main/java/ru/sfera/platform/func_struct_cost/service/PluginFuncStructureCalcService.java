@@ -19,6 +19,8 @@ import ru.sfera.platform.func_struct_cost.model.entity.JpaFuncStructCost;
 import ru.sfera.platform.func_struct_cost.model.entity.JpaRateChangeHistory;
 import ru.sfera.platform.func_struct_cost.repository.FuncStructCostRepository;
 import ru.sfera.platform.func_struct_cost.repository.RateChangeHistoryRepository;
+import ru.sfera.platform.func_struct_cost.service.calc.AggregateContribution;
+import ru.sfera.platform.func_struct_cost.service.calc.AggregateRowBuilder;
 import ru.sfera.platform.func_struct_cost.service.calc.CalculationContext;
 import ru.sfera.platform.func_struct_cost.service.calc.EngagementFormatRegistry;
 import ru.sfera.platform.func_struct_cost.service.calc.PsnAssignmentInfo;
@@ -101,6 +103,7 @@ public class PluginFuncStructureCalcService {
     private final PsnCostCalculator psnCostCalculator;
     private final PsnPositionCountCalculator psnPositionCountCalculator;
     private final PsnRowBuilder psnRowBuilder;
+    private final AggregateRowBuilder aggregateRowBuilder;
 
     private final PathComparator pathComparator = new TeamPathComparator();
 
@@ -187,12 +190,27 @@ public class PluginFuncStructureCalcService {
                     utilizationRate
             );
 
-            // Расчёт по поддереву root-сущности. Сама строка root уже сохранена
-            // blankCost'ом, ниже её обновляем с финальной суммой и статусом.
-            BigDecimal sum = aggregateRootEntity(rootEntity, cost.getPath(), ctx);
+            // Расчёт по поддереву root-сущности. Сама строка root уже создана
+            // blankCost'ом — здесь обновляем её всеми 24 атрибутами из
+            // финального AggregateContribution (ТЗ 3.4.2/3/4).
+            AggregateContribution rootContribution =
+                    aggregateRootEntity(rootEntity, cost.getPath(), ctx);
 
-            cost.setCost(sum);
-            cost.setStatus(DONE);
+            // cost / work_days / 4 численности — из агрегата
+            cost.setCost(rootContribution.cost());
+            cost.setWorkDays(rootContribution.workDays());
+            cost.setProvidedPositionCount(rootContribution.providedPositionCount());
+            cost.setExternalProvidedPositionCount(rootContribution.externalProvidedPositionCount());
+            cost.setExternalProvidedPositionNoFixPriceCount(
+                    rootContribution.externalProvidedPositionNoFixPriceCount());
+            cost.setTotalPositionCount(rootContribution.totalPositionCount());
+            // Поля, одинаковые для всех агрегатов (ТЗ 3.4.2/3 + решения методолога)
+            cost.setRate(null);                                     // ТЗ атр.14
+            cost.setShare(null);                                    // ТЗ + решение #2
+            cost.setWorkHours(BigDecimal.valueOf(8));               // ТЗ атр.17
+            cost.setUtilizationRate(utilizationRate);               // ТЗ атр.19
+            cost.setErrorMessage(null);
+            cost.setStatus(DONE);                                   // решение #3
             costToSave.addFirst(cost);
             funcStructCostRepository.saveAll(costToSave);
         } catch (RestClientException e) {
@@ -240,79 +258,93 @@ public class PluginFuncStructureCalcService {
      * суммой и статусом DONE.
      *
      * @return сумма стоимости root-сущности (для записи в {@code cost.cost})
+    /**
+     * Считает агрегат root-сущности (запрошенной пользователем).
+     *
+     * <p>Сама строка root в БД уже создана {@code blankCost()}; здесь её
+     * не пересохраняем — {@link #calculate(long)} обновит её всеми
+     * 24 атрибутами из возвращённого {@link AggregateContribution}.
+     *
+     * <p>Формула (ТЗ 3.4.2 / 3.4.3 / 3.4.4 атр.12):
+     * {@code cost = Σ(прямые ПФС) × utilization_rate + Σ(дочерние агрегаты)}.
+     * Util применяется только к прямым ПФС: для дочерних агрегатов
+     * util уже включён внутри их собственного расчёта.
+     *
+     * @return полный вклад root для обновления его строки
      */
-    private BigDecimal aggregateRootEntity(ReadOnlyEntity rootEntity, String path, CalculationContext ctx) {
-        BigDecimal directPsnsCost = calculateDirectPsnsCost(rootEntity, path, ctx);
-        BigDecimal childrenCost = aggregateChildEntities(rootEntity, path, ctx);
-        // 4.2: для root уровня (стрим/кластер/команда) к directPsnsCost
-        // нужно будет применить utilization_rate. Сейчас (4.1) — поведение
-        // совместимо со старым кодом: utilization уже учтён внутри ПФС.
-        return directPsnsCost.add(childrenCost);
+    private AggregateContribution aggregateRootEntity(ReadOnlyEntity rootEntity, String path, CalculationContext ctx) {
+        AggregateContribution directPsns = calculateDirectPsnsCost(rootEntity, path, ctx);
+        AggregateContribution children = aggregateChildEntities(rootEntity, path, ctx);
+        // util только на прямые ПФС, дочерние агрегаты уже c util внутри
+        return directPsns.multiplyCostBy(ctx.utilizationRate()).plus(children);
     }
 
     /**
-     * Рекурсивно считает стоимость не-root entity. Сохраняет строку для
-     * этой entity в {@code ctx.costToSave()}.
+     * Рекурсивно считает агрегат не-root entity. Создаёт и сохраняет строку
+     * для этой entity в {@code ctx.costToSave()} через {@link AggregateRowBuilder}
+     * со всеми 24 атрибутами ТЗ 3.4.2/3.4.3.
      *
-     * @return сумма стоимости entity (для агрегации родителем)
+     * @return вклад entity (с уже применённым util к прямым ПФС) — для
+     *         агрегации родителем
      */
-    private BigDecimal aggregateEntityRecursive(ReadOnlyEntity entity, ReadOnlyEntity parent,
+    private AggregateContribution aggregateEntityRecursive(ReadOnlyEntity entity, ReadOnlyEntity parent,
                                                 String path, CalculationContext ctx) {
-        BigDecimal directPsnsCost = calculateDirectPsnsCost(entity, path, ctx);
-        BigDecimal childrenCost = aggregateChildEntities(entity, path, ctx);
-        // 4.2 модифицирует эту строку: умножение directPsnsCost на utilization_rate
-        BigDecimal totalCost = directPsnsCost.add(childrenCost);
+        AggregateContribution directPsns = calculateDirectPsnsCost(entity, path, ctx);
+        AggregateContribution children = aggregateChildEntities(entity, path, ctx);
+        AggregateContribution own = directPsns.multiplyCostBy(ctx.utilizationRate()).plus(children);
 
-        ctx.costToSave().add(JpaFuncStructCost.builder()
-                .entityId(entity.getId())
-                .parentId(parent.getId())
-                .cost(totalCost)
-                .createDate(LocalDateTime.now())
-                .createdById(userService.getUser(AuthenticationExtractor.getPrincipal()).getId())
-                .startDate(ctx.periodStartDate())
-                .endDate(ctx.periodEndDate())
-                .superSprint(ctx.superSprint())
-                .year(ctx.year())
-                .includeTechSprint(ctx.includeTechSprint())
-                .status(DONE)
-                .path(path)
-                .calculationId(ctx.calculationId())
-                .build()
+        // Строка агрегата TEM/CLS — все 24 атрибута через AggregateRowBuilder.
+        // По решению методолога #5: пустой агрегат тоже пишется, с нулями.
+        var rowInput = new AggregateRowBuilder.AggregateRowInput(
+                entity.getId(),
+                parent.getId(),
+                path);
+        ctx.costToSave().add(
+                aggregateRowBuilder.build(
+                        rowInput, own, ctx, ctx.currentUserId(), ctx.utilizationRate())
         );
-        return totalCost;
+
+        return own;
     }
 
     /**
      * Рекурсивно обходит дочерние entity (через {@code findByParent}).
      *
-     * @return сумма стоимости дочерних entity
+     * <p>ТЗ 3.4.2: «Выбираем подчинённые... в статусе не Архив (archive)» —
+     * фильтруем архивных детей здесь, до того как заходим в них.
+     * Их собственные ПФС в расчёт уже не попадают.
+     *
+     * @return сумма вкладов всех не-архивных детей
      */
-    private BigDecimal aggregateChildEntities(ReadOnlyEntity entity, String path, CalculationContext ctx) {
+    private AggregateContribution aggregateChildEntities(ReadOnlyEntity entity, String path, CalculationContext ctx) {
         return entityService.findByParent(entity).stream()
+                .filter(child -> !isInArchive(child))
                 .map(child -> {
                     String newPath = "%s.%s".formatted(path, child.getNumber());
                     return aggregateEntityRecursive(child, entity, newPath, ctx);
                 })
-                .reduce(BigDecimal.ZERO, BigDecimal::add);
+                .reduce(AggregateContribution.zero(), AggregateContribution::plus);
     }
 
     /**
-     * Считает суммарную стоимость ПФС, привязанных напрямую к {@code entity}
-     * через teamRole/teamLeaderRole-связи. Для каждой ПФС вызывает
+     * Считает агрегированный вклад ПФС, привязанных напрямую к {@code entity}
+     * (через teamRole/teamLeaderRole-связи). Для каждой ПФС вызывает
      * {@link #calculatePsnRow}, который собирает строку в {@code ctx.costToSave()}.
      *
      * <p>ТЗ 3.4.1: «Не принадлежат объектам ФС в статусе Архив». Здесь это
      * означает — если непосредственный родитель ПФС ({@code entity})
      * находится в архиве, его прямые ПФС в расчёт не идут.
      *
-     * @return сумма стоимости прямых ПФС
+     * @return сумма по всем прямым ПФС (cost, work_days, 4 численности).
+     *         {@code cost} <i>без</i> {@code utilization_rate} — родитель
+     *         применит util сам на шаге D.
      */
-    private BigDecimal calculateDirectPsnsCost(ReadOnlyEntity entity, String path, CalculationContext ctx) {
+    private AggregateContribution calculateDirectPsnsCost(ReadOnlyEntity entity, String path, CalculationContext ctx) {
         if (isInArchive(entity)) {
             log.debug("Родитель {} в архиве — прямые ПФС не учитываются", entity.getNumber());
-            return BigDecimal.ZERO;
+            return AggregateContribution.zero();
         }
-        BigDecimal sum = BigDecimal.ZERO;
+        AggregateContribution sum = AggregateContribution.zero();
         for (ReadOnlyRelation rel : entity.getDirectRelations()) {
             if (!isRoleCorrect(rel.getRelationType().getCode())) {
                 continue;
@@ -321,7 +353,7 @@ public class PluginFuncStructureCalcService {
             if (!isFuncPositionInCorrectStatus(psn)) {
                 continue;
             }
-            sum = sum.add(calculatePsnRow(psn, entity, path, ctx));
+            sum = sum.plus(calculatePsnRow(psn, entity, path, ctx));
         }
         return sum;
     }
@@ -339,10 +371,11 @@ public class PluginFuncStructureCalcService {
      *       и кладёт её в {@code ctx.costToSave()}.</li>
      * </ol>
      *
-     * @return стоимость ПФС для агрегации родителем
-     *         (0 если cost = null, т.е. для internal/fixPrice/специальных форматов)
+     * @return вклад ПФС в агрегат родителя ({@code cost} <i>без</i>
+     *         utilization_rate — родитель применит util сам;
+     *         {@code workDays} и 4 поля численности — те, что записаны в строку)
      */
-    private BigDecimal calculatePsnRow(ReadOnlyEntity psn, ReadOnlyEntity parent,
+    private AggregateContribution calculatePsnRow(ReadOnlyEntity psn, ReadOnlyEntity parent,
                                         String parentPath, CalculationContext ctx) {
         // 1. Атрибуты самой ПФС
         String positionType = readString(psn, "positionType");
@@ -399,8 +432,11 @@ public class PluginFuncStructureCalcService {
                 psn.getNumber(), costResult.cost(),
                 BigDecimal.valueOf(costResult.psnWorkDays()).multiply(share), counts);
 
-        // 7. Для агрегации возвращаем cost (null трактуем как 0)
-        return costResult.cost() != null ? costResult.cost() : BigDecimal.ZERO;
+        // 7. Возвращаем вклад в агрегат родителя (6 чисел вместо одного cost).
+        // Шаг C: aggregateRootEntity/aggregateEntityRecursive пока берут только
+        // .cost() — поведение совместимо с 3.4.1. Шаг D добавит util и
+        // заполнение всех 24 атрибутов строки агрегата.
+        return AggregateContribution.forPsn(costResult, counts, share);
     }
 
     /**
