@@ -6,10 +6,11 @@ import org.springframework.stereotype.Component;
 import ru.sfera.platform.domain.entity.Entity;
 import ru.sfera.platform.team.api.common.service.CatalogService;
 
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.stream.Collectors;
 
 /**
  * Реестр форматов вовлечения, используемых в расчёте стоимости ПФС.
@@ -23,10 +24,14 @@ import java.util.stream.Collectors;
  *       устанавливается в {@code 0} (специальный режим биллинга).</li>
  * </ul>
  *
+ * <p>Дополнительно хранит мэппинг {@code code → name} для всех загруженных
+ * форматов — используется в Excel-отчёте «Ошибки» (колонка P) для вывода
+ * читаемого имени формата.
+ *
  * <p>Поскольку справочник заполняется единожды и редко меняется, реестр
  * реализован как singleton-компонент с lazy-инициализацией: при первом
  * вызове {@link #initIfNeeded()} тянется содержимое из {@link CatalogService}
- * по русским именам форматов и кэшируется в коды (entity.number).
+ * и кэшируется.
  *
  * <p>Если справочник изменится в процессе работы приложения — потребуется
  * рестарт или ручной сброс. На текущем этапе это допустимо.
@@ -43,17 +48,41 @@ public class EngagementFormatRegistry {
 
     private final Set<String> defaultFormatCodes = new HashSet<>();
     private final Set<String> specialFormatCodes = new HashSet<>();
+    /** Полный мэппинг {@code code → name} всех неархивных форматов. */
+    private final Map<String, String> nameByCode = new HashMap<>();
 
     private final CatalogService catalogService;
 
     /**
      * Идемпотентная инициализация. Должна вызываться перед первым обращением
      * к {@link #isDefault(String)} / {@link #isSpecial(String)} /
-     * {@link #isRecognised(String)}. Повторные вызовы — no-op.
+     * {@link #isRecognised(String)} / {@link #getName(String)}.
+     * Повторные вызовы — no-op.
      */
     public void initIfNeeded() {
-        loadIfEmpty(defaultFormatCodes, DEFAULT_FORMAT_NAMES);
-        loadIfEmpty(specialFormatCodes, SPECIAL_FORMAT_NAMES);
+        if (!nameByCode.isEmpty()) {
+            return;
+        }
+        var page = catalogService.getCatalogByType(
+                ENGAGEMENT_FORMAT_TYPE,
+                "archivalSign = false",
+                Pageable.unpaged()
+        );
+        for (Entity entity : page) {
+            String code = entity.getNumber();
+            String name = entity.getName();
+            if (code == null) {
+                continue;
+            }
+            if (name != null) {
+                nameByCode.put(code, name);
+                if (DEFAULT_FORMAT_NAMES.contains(name)) {
+                    defaultFormatCodes.add(code);
+                } else if (SPECIAL_FORMAT_NAMES.contains(name)) {
+                    specialFormatCodes.add(code);
+                }
+            }
+        }
     }
 
     /** {@code true} если код относится к default-форматам. */
@@ -71,23 +100,17 @@ public class EngagementFormatRegistry {
         return isDefault(formatCode) || isSpecial(formatCode);
     }
 
-    private void loadIfEmpty(Set<String> target, Set<String> formatNames) {
-        if (!target.isEmpty()) {
-            return;
+    /**
+     * Читаемое имя формата вовлечения для отображения (Excel-отчёт «Ошибки»,
+     * колонка P).
+     *
+     * @return имя формата если код известен, либо пустую строку (для {@code null}
+     *         или неизвестных кодов).
+     */
+    public String getName(String formatCode) {
+        if (formatCode == null) {
+            return "";
         }
-        String nameInQuery = formatNames.stream()
-                .map("'%s'"::formatted)
-                .collect(Collectors.joining(", ", "(", ")"));
-        var page = catalogService.getCatalogByType(
-                ENGAGEMENT_FORMAT_TYPE,
-                "name in %s and archivalSign = false".formatted(nameInQuery),
-                Pageable.unpaged()
-        );
-        target.addAll(
-                page.stream()
-                        .map(Entity::getNumber)
-                        .filter(Objects::nonNull)
-                        .toList()
-        );
+        return Objects.requireNonNullElse(nameByCode.get(formatCode), "");
     }
 }
