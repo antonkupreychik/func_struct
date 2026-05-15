@@ -31,6 +31,7 @@ import ru.sfera.platform.func_struct_cost.service.calc.RatePeriodResolver;
 import ru.sfera.platform.func_struct_cost.service.calc.WorkingDaysCalculator;
 import ru.sfera.platform.func_struct_cost.service.comparator.PathComparator;
 import ru.sfera.platform.func_struct_cost.service.comparator.TeamPathComparator;
+import ru.sfera.platform.func_struct_cost.service.report.ErrorReportPersistenceService;
 import ru.sfera.platform.func_struct_cost.validator.FuncStructCalcDataValidator;
 import ru.sfera.platform.readonly.entity.ReadOnlyEntity;
 import ru.sfera.platform.readonly.entity.ReadOnlyRelation;
@@ -105,6 +106,9 @@ public class PluginFuncStructureCalcService {
     private final PsnRowBuilder psnRowBuilder;
     private final AggregateRowBuilder aggregateRowBuilder;
 
+    // === Excel-отчёт об ошибках валидации (ТЗ Excel.Ошибки) === //
+    private final ErrorReportPersistenceService errorReportPersistenceService;
+
     private final PathComparator pathComparator = new TeamPathComparator();
 
     protected boolean isEntityTypeCorrect(String entityTypeCode) {
@@ -163,6 +167,20 @@ public class PluginFuncStructureCalcService {
                 this.processException(
                         new ValidationException("Pre-валидация не пройдена", failure.get().errorMessage()),
                         cost);
+                // ТЗ Excel.Ошибки: сохраняем детальные строки для последующей
+                // выгрузки в Excel. Делается ПОСЛЕ processException — статус
+                // ERROR в func_structure_cost уже зафиксирован, так что
+                // даже если сохранение деталей упадёт, основной flow ошибки
+                // не сломается. Inner try/catch не пускает исключение в
+                // outer catch блока calculate() — он бы повторно вызвал
+                // processException и был бы шум в логах.
+                try {
+                    errorReportPersistenceService.save(
+                            rootEntity, failure.get(), cost.getCalculationId());
+                } catch (Exception ex) {
+                    log.warn("Не удалось сохранить детали ошибок для excel-отчёта (calcId={})",
+                            cost.getCalculationId(), ex);
+                }
                 return;
             }
 
