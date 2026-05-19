@@ -14,11 +14,13 @@ import ru.sfera.platform.team.api.common.utils.RelationPropertiesConverter;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.stream.Collectors;
 
 /**
  * Pre-валидация данных перед расчётом стоимости (ТЗ 3.3).
@@ -78,7 +80,7 @@ public class FuncStructCalcDataValidator {
     public Optional<ValidationFailure> validate(ReadOnlyEntity rootEntity,
                                                 LocalDate periodStart,
                                                 LocalDate periodEnd) {
-        Set<String> failedPsnNumbers = new TreeSet<>();
+        List<ValidationError> errors = new ArrayList<>();
 
         List<ReadOnlyEntity> externalPsns = collectExternalPsns(rootEntity, periodStart, periodEnd);
         log.debug("Pre-валидация: найдено {} внешних ПФС для проверки", externalPsns.size());
@@ -86,29 +88,40 @@ public class FuncStructCalcDataValidator {
         // 1. ПФС без plannedRate (ТЗ 3.3, п.1.2)
         for (ReadOnlyEntity psn : externalPsns) {
             if (psn.getCustomFieldsValueByCode(PLANNED_RATE_FIELD) == null) {
-                failedPsnNumbers.add(psn.getNumber());
+                errors.add(new ValidationError.PsnError(psn));
             }
         }
 
-        // 2. Внешние назначения без resourceRate или с 0 (ТЗ 3.3, п.1.3)
+        // 2. Внешние назначения без resourceRate или с 0 (ТЗ 3.3, п.1.3).
+        // ТЗ Excel.Ошибки: «Если в ПФС несколько ошибочных назначений, то по
+        // каждой ошибке должна быть сформирована своя строка» — поэтому
+        // добавляем по одной ошибке на КАЖДОЕ плохое назначение, а не
+        // одну ошибку на ПФС.
         for (ReadOnlyEntity psn : externalPsns) {
-            boolean hasInvalidAssignment = psn.getDirectRelations().stream()
+            psn.getDirectRelations().stream()
                     .filter(rel -> EXTERNAL_RELATION_TYPE.equals(rel.getRelationType().getCode()))
                     .filter(rel -> isAssignmentStatusValid(rel.getRelatedEntity()))
                     .filter(rel -> isAssignmentInPeriod(rel, periodStart, periodEnd))
-                    .anyMatch(rel -> !isResourceRateValid(rel));
-            if (hasInvalidAssignment) {
-                failedPsnNumbers.add(psn.getNumber());
-            }
+                    .filter(rel -> !isResourceRateValid(rel))
+                    .forEach(rel -> errors.add(new ValidationError.AssignmentError(
+                            psn, rel.getRelatedEntity(), rel)));
         }
 
-        if (failedPsnNumbers.isEmpty()) {
+        if (errors.isEmpty()) {
             return Optional.empty();
         }
 
+        // Список уникальных номеров ПФС в стабильном порядке — для error_message
+        // и обратной совместимости (старые потребители читают failedPositionNumbers).
+        List<String> failedPsnNumbers = errors.stream()
+                .map(e -> e.psn().getNumber())
+                .collect(Collectors.toCollection(TreeSet::new))
+                .stream().toList();
+
         String errorMessage = ERROR_HEADER + ": " + String.join(", ", failedPsnNumbers);
-        log.info("Pre-валидация не пройдена: {}", errorMessage);
-        return Optional.of(new ValidationFailure(errorMessage, List.copyOf(failedPsnNumbers)));
+        log.info("Pre-валидация не пройдена: {} (всего {} строк ошибок)",
+                errorMessage, errors.size());
+        return Optional.of(new ValidationFailure(errorMessage, failedPsnNumbers, errors));
     }
 
     /**
@@ -269,13 +282,4 @@ public class FuncStructCalcDataValidator {
         }
         return true;
     }
-
-    /**
-     * Результат неуспешной валидации.
-     *
-     * @param errorMessage готовое сообщение для записи в
-     *                     {@code func_structure_cost.error_message}
-     * @param failedPositionNumbers номера ПФС, не прошедших проверку (отсортированы)
-     */
-    public record ValidationFailure(String errorMessage, List<String> failedPositionNumbers) {}
 }
